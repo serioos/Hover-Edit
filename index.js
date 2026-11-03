@@ -26,10 +26,10 @@ const HOTKEY_SLOTS = {
 
 const defaultSettings = {
     enabled: true,
-    alignCaret: true,   // scroll the chat so the caret ends up under the mouse
-    scrollOnDone: true, // after an edit is saved or canceled, scroll to where the caret was
-    highlight: true,    // highlight the word at the caret (entering, saving, canceling)
-    reopenCollapsed: true, // after an edit, reopen a collapsed <details> block that holds the caret
+    alignCaret: true,          // scroll the chat so the caret ends up under the mouse
+    scrollOnDone: true,        // after an edit is saved or canceled, scroll to where the caret was
+    highlight: true,           // highlight the word at the caret (entering, saving, canceling)
+    reopenCollapsed: true,     // after an edit, reopen a collapsed <details> block that holds the caret
     clickToEdit: false,        // click a word in a message to edit it (same as the edit hotkey)
     clickNeedsDouble: false,   // ...but only on a double click
     saveOnOutsideClick: false, // click outside the message editor to save the edit
@@ -42,12 +42,14 @@ const defaultSettings = {
 
 let lastX = 0;
 let lastY = 0;
-let capturing = null; // null | 'edit' | 'save': waiting for the user to press a new hotkey
-let busy = false;     // guards against double triggers while entering edit mode
-let lastDown = null;  // { x, y, target } of the latest primary pointer press
-let editStartedAt = 0; // performance.now() when an edit session was last started
+let capturing = null;     // null | 'edit' | 'copy' | 'delete' | 'save'
+let busy = false;         // guards against double triggers while entering edit mode
+let lastDown = null;      // { x, y, target } of the latest primary pointer press
+let editStartedAt = 0;    // performance.now() when an edit session was last started
+let currentEditor = null; // cached reference to the currently open message edit textarea
+let hasFallbackEditArea = false;
 
-const CLICK_SLOP = 5;         // px a press may move and still count as a click (not a drag)
+const CLICK_SLOP = 5;           // px a press may move and still count as a click (not a drag)
 const OUTSIDE_SAVE_GRACE = 400; // ms after an edit starts during which outside clicks are ignored
 
 // Things inside a message that have their own click behavior: never turn those into an edit
@@ -58,12 +60,18 @@ const KEEP_EDITING = '.mes_buttons, .mes_edit_buttons, .extraMesButtons, dialog,
     + '.swal2-container, .ui-dialog, .ui-autocomplete, .select2-container, .select2-dropdown';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// rAF is paused in background tabs, so never rely on it alone
+
+// rAF is paused in background tabs, so pair it with a timeout and clean up whichever loses
 const nextFrame = () => new Promise((r) => {
-    let done = false;
-    const fin = () => { if (!done) { done = true; r(); } };
-    requestAnimationFrame(fin);
-    setTimeout(fin, 50);
+    let rafId = 0;
+    let timerId = 0;
+    const fin = () => {
+        cancelAnimationFrame(rafId);
+        clearTimeout(timerId);
+        r();
+    };
+    rafId = requestAnimationFrame(fin);
+    timerId = setTimeout(fin, 50);
 });
 
 // Resolves with check()'s first truthy result, as soon as the DOM under `root` makes it
@@ -84,6 +92,13 @@ function waitFor(root, check, timeout) {
         }
         obs.observe(root, { childList: true, subtree: true });
     });
+}
+
+// Fast C++ selector lookup for a message by its mesid attribute
+function findMessageById(chat, mesId) {
+    if (!chat || mesId === null || mesId === undefined) return null;
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(mesId)) : String(mesId).replace(/["\\]/g, '\\$&');
+    return chat.querySelector(`.mes[mesid="${escaped}"]`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -138,7 +153,10 @@ function isNativeSave(hk) {
     return hk.code === 'Enter' && hk.ctrl && !hk.alt && !hk.shift && !hk.meta;
 }
 
-const MODIFIER_CODES = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight'];
+const MODIFIER_CODES = new Set([
+    'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight',
+    'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight',
+]);
 
 /* ------------------------------------------------------------------ */
 /* Text mapping: rendered text -> raw markdown text                    */
@@ -146,6 +164,14 @@ const MODIFIER_CODES = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'S
 
 const KEEP = /[\p{L}\p{N}]/u;
 const WORDCH = /[\p{L}\p{N}\p{M}]/u;
+
+// Precomputed ASCII lookup tables for O(1) branching and lowercasing
+const ASCII_KEEP = new Array(128).fill('');
+const ASCII_WORD = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) { ASCII_KEEP[c] = String.fromCharCode(c); ASCII_WORD[c] = 1; }
+for (let c = 65; c <= 90; c++) { ASCII_KEEP[c] = String.fromCharCode(c + 32); ASCII_WORD[c] = 1; }
+for (let c = 97; c <= 122; c++) { ASCII_KEEP[c] = String.fromCharCode(c); ASCII_WORD[c] = 1; }
+ASCII_WORD[95] = 1; // '_'
 
 // Sticky regexes: they only match exactly at lastIndex.
 // HTML tag (attributes may span lines and contain quoted ">"); <https://autolinks> are NOT tags
@@ -199,6 +225,8 @@ function atLineStart(str, i) {
 }
 
 const keepCache = new Map();
+const wordCache = new Map();
+
 // lowercase form of a code point if it is a letter/digit, otherwise ''
 function keepChar(cp) {
     let v = keepCache.get(cp);
@@ -211,35 +239,55 @@ function keepChar(cp) {
     return v;
 }
 
+function isWordCodePoint(cp) {
+    let v = wordCache.get(cp);
+    if (v === undefined) {
+        v = WORDCH.test(String.fromCodePoint(cp));
+        if (wordCache.size > 8000) wordCache.clear();
+        wordCache.set(cp, v);
+    }
+    return v;
+}
+
 // Reduce a string to only letters/digits (lowercased), remembering where each kept
 // character came from in the original string. This makes matching immune to markdown
 // symbols, quotes, whitespace differences, <br> vs newlines, etc.
 // For raw text, things that never show up as rendered text are skipped as well: HTML tags and
 // comments, {{macros}}, entities, code fence lines (```json), and link / image targets.
 // Inside code fences only macros are skipped, because everything else renders literally there.
-function normalize(str, isRaw = false, withMap = true) {
+// If `splitOffset >= 0` is given, also counts how many normalized characters came from indices
+// `< splitOffset` and where the last kept character before `splitOffset` ended.
+function normalize(str, isRaw = false, withMap = true, splitOffset = -1) {
     let text = '';
-    const map = withMap ? [] : null;
     const n = str.length;
+    const map = withMap ? new Int32Array(n) : null;
+    let mLen = 0;
     let inFence = false;
+    let splitCount = 0;
+    let lastKeptEnd = 0;
 
     for (let i = 0; i < n;) {
         const c = str.charCodeAt(i);
 
         if (c < 128) {
-            if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) {
-                text += str[i];
-                if (map) map.push(i);
-            } else if (c >= 65 && c <= 90) {
-                text += String.fromCharCode(c + 32);
-                if (map) map.push(i);
-            } else if (isRaw) {
+            const ch = ASCII_KEEP[c];
+            if (ch) {
+                text += ch;
+                if (map) map[mLen++] = i;
+                if (i < splitOffset) {
+                    splitCount++;
+                    lastKeptEnd = i + 1;
+                }
+                i++;
+                continue;
+            }
+            if (isRaw) {
                 let next = -1;
                 if (c === 123) { // {
                     if (str.charCodeAt(i + 1) === 123) next = sticky(RE_MACRO, str, i);
                 } else if (!inFence) {
-                    if (c === 60) next = skipTag(str, i);                                      // <
-                    else if (c === 38) next = sticky(RE_ENTITY, str, i);                       // &
+                    if (c === 60) next = skipTag(str, i);                                           // <
+                    else if (c === 38) next = sticky(RE_ENTITY, str, i);                            // &
                     else if (c === 93 && str.charCodeAt(i + 1) === 40) next = skipLinkDest(str, i); // ](
                     else if (c === 33 && str.charCodeAt(i + 1) === 91) next = skipImage(str, i);    // ![
                 }
@@ -253,25 +301,60 @@ function normalize(str, isRaw = false, withMap = true) {
             continue;
         }
 
-        const cp = str.codePointAt(i);
-        const v = keepChar(cp);
-        if (v) {
-            text += v;
-            if (map) for (let j = 0; j < v.length; j++) map.push(i);
+        // Only decode surrogate pairs when `c` is in the high-surrogate range
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            const cp = str.codePointAt(i);
+            const step = cp > 0xFFFF ? 2 : 1;
+            const v = keepChar(cp);
+            if (v) {
+                text += v;
+                if (map) for (let j = 0; j < v.length; j++) map[mLen++] = i;
+                if (i < splitOffset) {
+                    splitCount += v.length;
+                    lastKeptEnd = Math.min(splitOffset, i + step);
+                }
+            }
+            i += step;
+        } else {
+            const v = keepChar(c);
+            if (v) {
+                text += v;
+                if (map) for (let j = 0; j < v.length; j++) map[mLen++] = i;
+                if (i < splitOffset) {
+                    splitCount += v.length;
+                    lastKeptEnd = i + 1;
+                }
+            }
+            i++;
         }
-        i += cp > 0xFFFF ? 2 : 1;
     }
-    return { text, map };
+    return {
+        text,
+        map: map ? map.subarray(0, mLen) : null,
+        splitCount,
+        lastKeptEnd,
+    };
 }
 
-function findOccurrences(haystack, needle) {
-    const out = [];
+// Finds the occurrence of `needle` in `haystack` whose `(index + offset)` is closest to
+// `expected`, without allocating an array and breaking early once matches pass `expected`.
+function findBestOccurrence(haystack, needle, offset, expected) {
     let idx = haystack.indexOf(needle);
-    while (idx !== -1) {
-        out.push(idx);
-        idx = haystack.indexOf(needle, idx + 1);
+    if (idx === -1) return -1;
+    let best = idx + offset;
+    let bestDist = Math.abs(best - expected);
+
+    while ((idx = haystack.indexOf(needle, idx + 1)) !== -1) {
+        const candidate = idx + offset;
+        const d = Math.abs(candidate - expected);
+        if (d < bestDist) {
+            bestDist = d;
+            best = candidate;
+        } else if (candidate > expected) {
+            break; // Subsequent occurrences only increase `candidate` further from `expected`
+        }
     }
-    return out;
+    return best;
 }
 
 // Given an index `k` into the normalized text `srcText`, find the matching index in the
@@ -291,15 +374,8 @@ function matchIndex(srcText, dstText, k) {
             else { start = k; end = Math.min(sl, k + size * 2); }
             if (end - start < 3) continue;
             const needle = srcText.slice(start, end);
-            const occ = findOccurrences(dstText, needle);
-            if (!occ.length) continue;
-            let best = occ[0];
-            let bestDist = Infinity;
-            for (const o of occ) {
-                const d = Math.abs(o + (k - start) - expected);
-                if (d < bestDist) { bestDist = d; best = o; }
-            }
-            return best + (k - start);
+            const best = findBestOccurrence(dstText, needle, k - start, expected);
+            if (best !== -1) return best;
         }
     }
     return Math.round(expected);
@@ -317,33 +393,31 @@ function countBelow(arr, v) {
 }
 
 /**
- * @param {string} raw    the raw message text (what the edit textarea contains)
- * @param {string} before rendered text from the start of the message up to the caret
- * @param {string} full   the full rendered text of the message
+ * @param {string} raw         the raw message text (what the edit textarea contains)
+ * @param {string} full        the full rendered text of the message
+ * @param {number} caretOffset character index into `full` at the caret position
  * @returns {number} index into raw
  */
-function computeRawIndex(raw, before, full) {
-    const R = normalize(full, false, false);
-    const P = normalize(before, false, false);
-    const W = normalize(raw, true);
-    const k = P.text.length;
+function computeRawIndex(raw, full, caretOffset) {
+    const R = normalize(full, false, false, caretOffset);
+    const W = normalize(raw, true, true);
+    const wLen = W.text.length;
 
-    if (!W.text.length) return raw.length;
+    if (!wLen) return raw.length;
 
+    const k = R.splitCount;
     let a = matchIndex(R.text, W.text, k);
-
-    a = Math.max(0, Math.min(W.text.length, a));
+    a = Math.max(0, Math.min(wLen, a));
 
     // Number of non-letter chars (spaces, punctuation) directly before the caret
-    const gapMatch = before.match(/[^\p{L}\p{N}]*$/u);
-    const gap = gapMatch ? gapMatch[0].length : 0;
+    const gap = Math.max(0, caretOffset - R.lastKeptEnd);
 
-    const base = a > 0 ? W.map[a - 1] + 1 : 0;               // just after the previous letter
-    const limit = a < W.text.length ? W.map[a] : raw.length; // just before the next letter
+    const base = a > 0 ? W.map[a - 1] + 1 : 0;   // just after the previous letter
+    const limit = a < wLen ? W.map[a] : raw.length; // just before the next letter
 
     // Caret sits right after whitespace -> it's at the start of the next word,
     // so skip over any markdown symbols in between (e.g. "** nice").
-    if (gap > 0 && /\s$/.test(before)) return limit;
+    if (gap > 0 && caretOffset > 0 && /\s/.test(full[caretOffset - 1])) return limit;
 
     return Math.min(base + gap, limit);
 }
@@ -355,25 +429,20 @@ function computeRawIndex(raw, before, full) {
 function isWordCh(str, i) {
     const c = str.charCodeAt(i);
     if (c !== c) return false; // NaN: out of range
-    if (c < 128) return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+    if (c < 128) return ASCII_WORD[c] === 1;
     if (c >= 0xD800 && c <= 0xDFFF) {
         // Treat astral letters/numbers/marks as word characters, but don't accidentally treat
         // every emoji or other surrogate-pair symbol as part of a word.
-        if (c >= 0xDC00 && i > 0) {
+        if (c >= 0xDC00) {
+            if (i <= 0) return false;
             const prev = str.charCodeAt(i - 1);
-            if (prev >= 0xD800 && prev <= 0xDBFF) {
-                return WORDCH.test(String.fromCodePoint(str.codePointAt(i - 1)));
-            }
+            return prev >= 0xD800 && prev <= 0xDBFF && isWordCodePoint(str.codePointAt(i - 1));
         }
-        if (c <= 0xDBFF && i + 1 < str.length) {
-            const next = str.charCodeAt(i + 1);
-            if (next >= 0xDC00 && next <= 0xDFFF) {
-                return WORDCH.test(String.fromCodePoint(str.codePointAt(i)));
-            }
-        }
-        return false;
+        if (i + 1 >= str.length) return false;
+        const next = str.charCodeAt(i + 1);
+        return next >= 0xDC00 && next <= 0xDFFF && isWordCodePoint(str.codePointAt(i));
     }
-    return WORDCH.test(str[i]);
+    return isWordCodePoint(c);
 }
 
 // word character, or an apostrophe sitting between two word characters (don't, it's)
@@ -430,17 +499,25 @@ function wordIndexNear(str, pos) {
 const knownEditAreas = new WeakSet(); // fallback for SillyTavern versions with other ids/classes
 const originalEditValues = new WeakMap(); // textarea -> raw text when this edit session began
 
-function findEditTextarea(mes) {
-    if (!mes) return null;
-    return mes.querySelector('.mes_text textarea#curEditTextarea, .mes_text textarea.edit_textarea')
-        ?? [...mes.querySelectorAll('.mes_text textarea')].find((ta) => knownEditAreas.has(ta))
-        ?? null;
+// The message's own editor (NOT a <textarea> that is part of the message's rendered HTML).
+// Checks O(1) id/class properties BEFORE walking ancestors with .closest('.mes_text').
+function isEditTextarea(el) {
+    return !!el && el.tagName === 'TEXTAREA'
+        && (el.id === 'curEditTextarea' || el.classList.contains('edit_textarea') || knownEditAreas.has(el))
+        && !!el.closest('.mes_text');
 }
 
-// The message's own editor (NOT a <textarea> that is part of the message's rendered HTML)
-function isEditTextarea(el) {
-    return !!el && el.tagName === 'TEXTAREA' && !!el.closest('.mes_text')
-        && (el.id === 'curEditTextarea' || el.classList.contains('edit_textarea') || knownEditAreas.has(el));
+function findEditTextarea(mes) {
+    if (!mes) return null;
+    if (currentEditor?.isConnected && mes.contains(currentEditor)) return currentEditor;
+    let ta = mes.querySelector('.mes_text textarea#curEditTextarea, .mes_text textarea.edit_textarea');
+    if (!ta && hasFallbackEditArea) {
+        for (const t of mes.querySelectorAll('.mes_text textarea')) {
+            if (knownEditAreas.has(t)) { ta = t; break; }
+        }
+    }
+    if (ta) currentEditor = ta;
+    return ta;
 }
 
 function caretFromPoint(x, y) {
@@ -455,17 +532,30 @@ function caretFromPoint(x, y) {
     return null;
 }
 
-function getRenderedContext(mesText, x, y) {
+function getRenderedContext(mesText, x, y, knownPos = null) {
     const full = mesText.textContent || '';
-    const pos = caretFromPoint(x, y);
-    if (!pos || !mesText.contains(pos.node)) return { before: '', full };
+    const pos = knownPos ?? caretFromPoint(x, y);
+    if (!pos || !mesText.contains(pos.node)) return { full, caretOffset: 0 };
+
+    // Fast path when hit-testing lands directly on a Text node: sum preceding text node
+    // lengths without creating a DOM Range or allocating a substring.
+    if (pos.node.nodeType === Node.TEXT_NODE) {
+        const walker = document.createTreeWalker(mesText, NodeFilter.SHOW_TEXT);
+        let acc = 0;
+        let node;
+        while ((node = walker.nextNode())) {
+            if (node === pos.node) return { full, caretOffset: acc + pos.offset };
+            acc += node.nodeValue.length;
+        }
+    }
+
     try {
         const range = document.createRange();
         range.setStart(mesText, 0);
         range.setEnd(pos.node, pos.offset);
-        return { before: range.toString(), full };
+        return { full, caretOffset: range.toString().length };
     } catch {
-        return { before: '', full };
+        return { full, caretOffset: 0 };
     }
 }
 
@@ -502,36 +592,42 @@ function caretPos(ta) {
     return ta.selectionStart ?? ta.value.length;
 }
 
-// Put the caret at pos, selecting the actual word it is on when highlighting is enabled
-function placeCaret(ta, pos) {
-    ta.focus({ preventScroll: true });
-    activeHl = null;
-    if (cfg().highlight) {
-        const v = ta.value;
-        const i = wordIndexNear(v, pos);
-        if (i >= 0) {
-            const [s, e] = expandWord(v, i);
-            ta.setSelectionRange(s, e);
-            activeHl = { ta, start: s, end: e, pos };
-            return;
-        }
-    }
-    ta.setSelectionRange(pos, pos);
-}
-
 function onBeforeInput(e) {
     // Do not collapse the browser selection here: the browser must replace the highlighted
     // word naturally when the user types, pastes, or deletes. Only discard our caret marker.
     if (activeHl && e.target === activeHl.ta) activeHl = null;
 }
 
-// Selecting the word in the rendered (non-edit) message
-function highlightRendered(mesText, idx) {
-    const full = mesText.textContent || '';
-    if (idx == null || idx < 0 || idx >= full.length) return;
-    const [s, e] = expandWord(full, idx);
-    const range = rangeFromOffsets(mesText, s, e);
-    if (!range) return;
+// Put the caret at pos, selecting the actual word it is on when highlighting is enabled.
+// Optionally accepts precomputed [start, end] bounds to avoid recalculating after layout settles.
+function placeCaret(ta, pos, precomputedBounds = undefined) {
+    ta.focus({ preventScroll: true });
+    activeHl = null;
+    if (cfg().highlight) {
+        let bounds = precomputedBounds;
+        if (bounds === undefined) {
+            const v = ta.value;
+            const i = wordIndexNear(v, pos);
+            bounds = i >= 0 ? expandWord(v, i) : null;
+        }
+        if (bounds) {
+            const [s, e] = bounds;
+            ta.setSelectionRange(s, e);
+            activeHl = { ta, start: s, end: e, pos };
+            ta.addEventListener('beforeinput', onBeforeInput, { capture: true, once: true });
+            return bounds;
+        }
+    }
+    ta.setSelectionRange(pos, pos);
+    return null;
+}
+
+// Selecting the word in the rendered (non-edit) message using pre-resolved DOM positions
+function highlightRenderedPositions(sPos, ePos) {
+    if (!sPos || !ePos) return;
+    const range = document.createRange();
+    range.setStart(sPos.node, sPos.offset);
+    range.setEnd(ePos.node, ePos.offset);
     const sel = window.getSelection();
     sel.removeAllRanges();
     sel.addRange(range);
@@ -541,33 +637,47 @@ function highlightRendered(mesText, idx) {
 /* Scrolling the caret under the mouse                                 */
 /* ------------------------------------------------------------------ */
 
+const MIRROR_PROPS = [
+    'boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+    'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+    'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariant', 'fontKerning',
+    'fontFeatureSettings', 'fontVariationSettings', 'letterSpacing', 'lineHeight',
+    'textTransform', 'textIndent', 'textAlign', 'direction', 'tabSize', 'wordSpacing',
+    'whiteSpace', 'overflowWrap', 'wordBreak',
+];
+
+let mirrorDiv = null;
+let mirrorText = null;
+let mirrorSpan = null;
+
+function getMirrorElements() {
+    if (!mirrorDiv) {
+        mirrorDiv = document.createElement('div');
+        mirrorText = document.createTextNode('');
+        mirrorSpan = document.createElement('span');
+        mirrorSpan.textContent = '\u200b';
+        mirrorDiv.append(mirrorText, mirrorSpan);
+        mirrorDiv.style.cssText = 'position:absolute;visibility:hidden;top:0;left:-9999px;height:auto;pointer-events:none;';
+    }
+    return { div: mirrorDiv, text: mirrorText, span: mirrorSpan };
+}
+
 function measureCaretTop(textarea, pos) {
     const cs = getComputedStyle(textarea);
-    const div = document.createElement('div');
-    const props = [
-        'boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
-        'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
-        'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariant', 'fontKerning',
-        'fontFeatureSettings', 'fontVariationSettings', 'letterSpacing', 'lineHeight',
-        'textTransform', 'textIndent', 'textAlign', 'direction', 'tabSize', 'wordSpacing',
-        'whiteSpace', 'overflowWrap', 'wordBreak',
-    ];
-    for (const p of props) div.style[p] = cs[p];
+    const { div, text, span } = getMirrorElements();
+
+    for (let i = 0; i < MIRROR_PROPS.length; i++) {
+        const p = MIRROR_PROPS[i];
+        div.style[p] = cs[p];
+    }
     // A vertical scrollbar narrows the text area, which changes the wrapping: mirror that
     const scrollbar = textarea.offsetWidth - textarea.clientWidth
         - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
     if (scrollbar > 0) div.style.width = `${parseFloat(cs.width) - scrollbar}px`;
-    div.style.position = 'absolute';
-    div.style.visibility = 'hidden';
-    div.style.top = '0';
-    div.style.left = '-9999px';
     div.style.whiteSpace = cs.whiteSpace || 'pre-wrap';
     div.style.overflowWrap = cs.overflowWrap || 'break-word';
-    div.style.height = 'auto';
-    div.textContent = textarea.value.slice(0, pos);
-    const span = document.createElement('span');
-    span.textContent = '\u200b';
-    div.appendChild(span);
+
+    text.nodeValue = textarea.value.slice(0, pos);
     document.body.appendChild(div);
     const top = span.offsetTop;
     const height = span.offsetHeight;
@@ -602,38 +712,28 @@ function caretViewportY(textarea, pos) {
     return rect.top + textarea.clientTop + top - textarea.scrollTop + height / 2;
 }
 
-// Text node + offset for a character offset into root.textContent
-function textPositionAt(root, offset) {
+// Single TreeWalker pass to resolve the caret position and optional word [s, e) range at once
+function resolveTextPositions(root, caretIdx, wordStart, wordEnd) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const needWord = wordStart >= 0 && wordEnd >= wordStart;
     let acc = 0;
     let node;
-    while ((node = walker.nextNode())) {
-        const len = node.nodeValue.length;
-        if (offset < acc + len) return { node, offset: offset - acc };
-        acc += len;
-    }
-    return null;
-}
+    let caret = null;
+    let sPos = null;
+    let ePos = null;
 
-// Range covering [s, e) of root.textContent
-function rangeFromOffsets(root, s, e) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    let acc = 0;
-    let node;
-    let sNode = null;
-    let sOff = 0;
     while ((node = walker.nextNode())) {
         const len = node.nodeValue.length;
-        if (!sNode && s < acc + len) { sNode = node; sOff = s - acc; }
-        if (sNode && e <= acc + len) {
-            const range = document.createRange();
-            range.setStart(sNode, sOff);
-            range.setEnd(node, e - acc);
-            return range;
+        const nextAcc = acc + len;
+        if (!caret && caretIdx < nextAcc) caret = { node, offset: caretIdx - acc };
+        if (needWord) {
+            if (!sPos && wordStart < nextAcc) sPos = { node, offset: wordStart - acc };
+            if (sPos && !ePos && wordEnd <= nextAcc) ePos = { node, offset: wordEnd - acc };
         }
-        acc += len;
+        if (caret && (!needWord || ePos)) break;
+        acc = nextAcc;
     }
-    return null;
+    return { caret, sPos, ePos };
 }
 
 // Translate a caret position from a modified raw string to a related raw string. Used on
@@ -656,35 +756,35 @@ function mapRawPosition(fromRaw, toRaw, pos) {
     return Math.max(toBase, Math.min(toBase + gap.length, toLimit));
 }
 
-// Index into mesText.textContent of the letter/digit that the raw-text position `pos`
-// corresponds to in the rendered message (or null).
-function locateRendered(mesText, raw, pos) {
-    const R = normalize(mesText.textContent || '');
-    if (!R.text.length) return null;
+// Precompute the normalized raw text state once per finish sequence
+function prepareRawFinishState(raw, pos) {
     const W = normalize(raw, true);
-
-    // How many letters/digits sit before the caret in the raw text
     const k = countBelow(W.map, pos);
-
-    const a = Math.max(0, Math.min(R.text.length, matchIndex(W.text, R.text, k)));
-
-    // Whitespace between the previous letter and the caret -> the caret belongs to the next
-    // word (which may be on the next line); otherwise to the end of the previous word.
     let afterSpace = k === 0;
     if (!afterSpace) {
         const from = W.map[k - 1] + 1;
         afterSpace = /\s/.test(raw.slice(from, Math.max(from, pos)));
     }
+    return { W, k, afterSpace };
+}
+
+// Index into `full` (mesText.textContent) of the letter/digit that the precomputed raw state
+// corresponds to in the rendered message (or null).
+function locateRenderedFromState(full, rawState) {
+    const R = normalize(full);
+    if (!R.text.length) return null;
+    const { W, k, afterSpace } = rawState;
+    const a = Math.max(0, Math.min(R.text.length, matchIndex(W.text, R.text, k)));
     const useNext = a < R.text.length && (a === 0 || afterSpace);
     const li = useNext ? a : a - 1;
     return li >= 0 ? R.map[li] : null;
 }
 
 // SillyTavern re-renders a message with its collapsible blocks (<details>) closed, which hides
-// the text we want to scroll to / highlight. Reopen the blocks that contain the character at
-// `idx` (nested ones too); a caret on a block's own <summary> line needs nothing.
-function openCollapsedAround(mesText, idx) {
-    const start = textPositionAt(mesText, idx)?.node.parentElement;
+// the text we want to scroll to / highlight. Reopen the blocks that contain `caretPos`
+// (nested ones too); a caret on a block's own <summary> line needs nothing.
+function openCollapsedAround(mesText, caretPosObj) {
+    const start = caretPosObj?.node?.parentElement;
     if (!start) return;
     const summary = start.closest('summary');
     for (let el = start; el && el !== mesText; el = el.parentElement) {
@@ -692,40 +792,67 @@ function openCollapsedAround(mesText, idx) {
     }
 }
 
-// Viewport Y of the character at `idx` in mesText.textContent
-function rectYAt(mesText, idx) {
-    const start = textPositionAt(mesText, idx);
-    if (!start) return null;
+// Viewport Y of the character at `caretPosObj` in mesText
+function rectYAtPosition(mesText, caretPosObj) {
+    if (!caretPosObj) return null;
+    const { node, offset } = caretPosObj;
     const range = document.createRange();
-    range.setStart(start.node, start.offset);
-    range.setEnd(start.node, Math.min(start.node.nodeValue.length, start.offset + 1));
+    range.setStart(node, offset);
+    range.setEnd(node, Math.min(node.nodeValue.length, offset + 1));
     const rects = range.getClientRects();
     const r = rects.length ? rects[0] : range.getBoundingClientRect();
     if (!r || (!r.height && !r.top)) return null;
     return r.top + r.height / 2;
 }
 
-function applyFinish(state) {
-    const chat = document.getElementById('chat');
-    if (!chat) return;
-    const mes = [...chat.querySelectorAll('.mes')].find((m) => m.getAttribute('mesid') === state.mesId);
+function applyFinish(state, chat, mes) {
     const mesText = mes?.querySelector('.mes_text');
     if (!mesText || findEditTextarea(mes)) return; // never restore over a newer, active edit
     const c = cfg();
 
-    const idx = locateRendered(mesText, state.value, state.pos);
+    state.rawState ??= prepareRawFinishState(state.value, state.pos);
+
+    const full = mesText.textContent || '';
+    if (state.cachedMesText !== mesText || state.cachedFull !== full) {
+        const idx = locateRenderedFromState(full, state.rawState);
+        let wordStart = -1;
+        let wordEnd = -1;
+        if (idx !== null && idx >= 0 && idx < full.length) {
+            [wordStart, wordEnd] = expandWord(full, idx);
+        }
+        state.cachedMesText = mesText;
+        state.cachedFull = full;
+        state.cachedIdx = idx;
+        state.cachedWordStart = wordStart;
+        state.cachedWordEnd = wordEnd;
+        state.cachedPositions = null;
+    }
+
+    const idx = state.cachedIdx;
+    if (idx === null) return;
+
+    if (!state.cachedPositions?.caret?.node?.isConnected) {
+        state.cachedPositions = resolveTextPositions(
+            mesText,
+            idx,
+            c.highlight ? state.cachedWordStart : -1,
+            c.highlight ? state.cachedWordEnd : -1,
+        );
+    }
+
+    const { caret, sPos, ePos } = state.cachedPositions;
 
     // Do this first: hidden text has no position to scroll to or highlight
-    if (c.reopenCollapsed && idx !== null) openCollapsedAround(mesText, idx);
+    if (c.reopenCollapsed && caret) openCollapsedAround(mesText, caret);
 
     // Selecting a rendered range can cause the browser to scroll it into view. Do that first,
     // then make the intended caret-position correction the last layout-changing operation.
-    if (c.highlight && idx !== null) {
-        try { highlightRendered(mesText, idx); } catch (err) { console.warn(LOG, 'highlight failed', err); }
+    if (c.highlight && sPos && ePos) {
+        try { highlightRenderedPositions(sPos, ePos); } catch (err) { console.warn(LOG, 'highlight failed', err); }
     }
 
-    if (c.scrollOnDone && idx !== null) {
-        const y = rectYAt(mesText, idx);
+    if (c.scrollOnDone && caret) {
+        const y = rectYAtPosition(mesText, caret);
         // If the mapping/geometry isn't trustworthy, leave the current scroll alone instead
         // of jumping to the top of the message as a misleading fallback.
         if (y === null) return;
@@ -757,6 +884,7 @@ function watchUserInput(initialEvent = null) {
 // Called right before SillyTavern applies (save) or discards (cancel) the edit,
 // while the textarea still exists.
 async function onEditFinishing(mes, textarea, reason = 'save', initialEvent = null) {
+    if (currentEditor === textarea) currentEditor = null;
     const c = cfg();
     if (!c.enabled || (!c.scrollOnDone && !c.highlight && !c.reopenCollapsed)) return;
     const mesId = mes.getAttribute('mesid');
@@ -770,7 +898,19 @@ async function onEditFinishing(mes, textarea, reason = 'save', initialEvent = nu
     const pos = reason === 'cancel' && originalValue !== undefined
         ? mapRawPosition(currentValue, originalValue, currentPos)
         : currentPos;
-    const state = { mesId, pos, value, y: null };
+    const state = {
+        mesId,
+        pos,
+        value,
+        y: null,
+        rawState: null,
+        cachedMesText: null,
+        cachedFull: null,
+        cachedIdx: null,
+        cachedWordStart: -1,
+        cachedWordEnd: -1,
+        cachedPositions: null,
+    };
     if (c.scrollOnDone) {
         try { state.y = caretViewportY(textarea, currentPos); } catch { /* fall back to centering */ }
     }
@@ -781,10 +921,9 @@ async function onEditFinishing(mes, textarea, reason = 'save', initialEvent = nu
     // Ignore the event that initiated finishing (e.g. the Escape key itself).
     const watcher = watchUserInput(initialEvent);
     try {
-        // Wait for SillyTavern to re-render the message without its editor. Match the attribute
-        // directly instead of interpolating it into a CSS selector.
+        // Wait for SillyTavern to re-render the message without its editor.
         const done = await waitFor(chat, () => {
-            const m = [...chat.querySelectorAll('.mes')].find((item) => item.getAttribute('mesid') === mesId);
+            const m = findMessageById(chat, mesId);
             return m && !findEditTextarea(m) ? m : null;
         }, 5000);
         if (!done || token !== finishToken || watcher.moved()) return;
@@ -796,9 +935,9 @@ async function onEditFinishing(mes, textarea, reason = 'save', initialEvent = nu
         for (const wait of [0, 150, 250]) {
             if (wait) await sleep(wait);
             if (token !== finishToken || watcher.moved()) return;
-            const currentMes = [...chat.querySelectorAll('.mes')].find((m) => m.getAttribute('mesid') === mesId);
+            const currentMes = findMessageById(chat, mesId);
             if (!currentMes || findEditTextarea(currentMes)) return;
-            applyFinish(state);
+            applyFinish(state, chat, currentMes);
         }
     } finally {
         watcher.release();
@@ -809,21 +948,20 @@ async function onEditFinishing(mes, textarea, reason = 'save', initialEvent = nu
 /* Main action                                                         */
 /* ------------------------------------------------------------------ */
 
-// Wait until the textarea has stopped resizing (SillyTavern auto-sizes it)
-async function settleLayout(el, maxFrames = 8) {
-    let prev = -1;
-    let stable = 0;
+// Wait until the textarea has stopped resizing (SillyTavern auto-sizes it).
+// Initializes `prev` to the current height so an already-sized textarea settles in 1 frame.
+async function settleLayout(el, maxFrames = 6) {
+    let prev = el.offsetHeight;
     for (let i = 0; i < maxFrames; i++) {
         await nextFrame();
         const h = el.offsetHeight;
-        stable = h === prev ? stable + 1 : 0;
+        if (h === prev) return;
         prev = h;
-        if (stable >= 2) return;
     }
 }
 
-async function editAtPoint(x, y) {
-    const mesText = hoveredMesText(x, y);
+async function editAtPoint(x, y, hit = null) {
+    const mesText = hit?.mesText?.isConnected ? hit.mesText : hoveredMesText(x, y);
     if (!mesText) return;
 
     const mes = mesText.closest('.mes');
@@ -831,7 +969,7 @@ async function editAtPoint(x, y) {
     if (!editBtn) return;
 
     // Capture rendered context BEFORE entering edit mode (the DOM will change)
-    const { before, full } = getRenderedContext(mesText, x, y);
+    const { full, caretOffset } = getRenderedContext(mesText, x, y, hit?.pos);
     const existing = new Set(mes.querySelectorAll('textarea'));
 
     // Invalidate any delayed restoration from an older save/cancel before this edit begins.
@@ -843,17 +981,23 @@ async function editAtPoint(x, y) {
         const ta = findEditTextarea(mes);
         if (ta) return ta;
         for (const t of mes.querySelectorAll('.mes_text textarea')) {
-            if (!existing.has(t)) { knownEditAreas.add(t); return t; }
+            if (!existing.has(t)) {
+                knownEditAreas.add(t);
+                hasFallbackEditArea = true;
+                currentEditor = t;
+                return t;
+            }
         }
         return null;
     }, 1500);
     if (!textarea) return;
+    currentEditor = textarea;
     originalEditValues.set(textarea, textarea.value);
 
     const initialValue = textarea.value;
-    const pos = Math.min(computeRawIndex(initialValue, before, full), initialValue.length);
+    const pos = Math.min(computeRawIndex(initialValue, full, caretOffset), initialValue.length);
 
-    placeCaret(textarea, pos);
+    const wordBounds = placeCaret(textarea, pos);
 
     // Let the textarea finish auto-sizing, then align it under the mouse. If the user has
     // already typed or moved the caret while the layout settled, don't steal focus/selection
@@ -868,15 +1012,17 @@ async function editAtPoint(x, y) {
     if (cfg().alignCaret) {
         try { alignCaret(textarea, pos, y); } catch (err) { console.warn(LOG, 'caret alignment failed', err); }
     }
-    // Reapply the highlight only if it remains our untouched selection.
-    if (textarea.value === initialValue && textarea.isConnected) placeCaret(textarea, pos);
+    // Reapply the highlight using the already-computed word bounds if still untouched.
+    if (textarea.value === initialValue && textarea.isConnected) {
+        placeCaret(textarea, pos, wordBounds);
+    }
 }
 
-async function trigger(x = lastX, y = lastY) {
+async function trigger(x = lastX, y = lastY, hit = null) {
     if (busy) return;
     busy = true;
     try {
-        await editAtPoint(x, y);
+        await editAtPoint(x, y, hit);
     } catch (err) {
         console.error(LOG, err);
     } finally {
@@ -954,7 +1100,8 @@ async function copyHovered(x = lastX, y = lastY) {
     else window.toastr?.error('Could not access the clipboard.', 'Hover Edit');
 }
 
-const escapeHtml = (str) => $('<div>').text(str).html();
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = (str) => String(str).replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
 
 async function confirmDeletion(mes) {
     const id = Number(mes.getAttribute('mesid'));
@@ -1005,7 +1152,12 @@ async function deleteAtPoint(x, y) {
             const ta = findEditTextarea(mes);
             if (ta) return ta;
             for (const t of mes.querySelectorAll('.mes_text textarea')) {
-                if (!existing.has(t)) { knownEditAreas.add(t); return t; }
+                if (!existing.has(t)) {
+                    knownEditAreas.add(t);
+                    hasFallbackEditArea = true;
+                    currentEditor = t;
+                    return t;
+                }
             }
             return null;
         }, 1500);
@@ -1020,6 +1172,7 @@ async function deleteAtPoint(x, y) {
         window.toastr?.warning('Could not find the delete button of this message.', 'Hover Edit');
         return;
     }
+    currentEditor = null;
     // Hover Edit already asked (or the option is off), so skip SillyTavern's own prompt too.
     // This is the same flag SillyTavern's /del command uses.
     $(delBtn).trigger('click', { fromSlashCommand: true });
@@ -1093,7 +1246,7 @@ function onKeyDown(e) {
     if (capturing) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (MODIFIER_CODES.includes(e.code)) return; // wait for the real key
+        if (MODIFIER_CODES.has(e.code)) return; // wait for the real key
         if (e.code === 'Escape') {
             capturing = null;
             refreshHotkeyButtons();
@@ -1150,7 +1303,7 @@ function onMouseMove(e) {
 // capture when clicking elsewhere, and drop our word marker when the user places their own caret.
 function onPointerDown(e) {
     if (e.button === 0) lastDown = { x: e.clientX, y: e.clientY, target: e.target };
-    if (capturing && !e.target.closest?.('.hover_edit_hotkey_btn')) {
+    if (capturing && !e.target?.closest?.('.hover_edit_hotkey_btn')) {
         capturing = null;
         refreshHotkeyButtons();
     }
@@ -1164,8 +1317,7 @@ function isPlainClick(e) {
 }
 
 // Is there a glyph of a word right under this point? (not a gap, punctuation or empty space)
-function pointOnWord(x, y) {
-    const pos = caretFromPoint(x, y);
+function pointOnWord(x, y, pos = caretFromPoint(x, y)) {
     if (!pos || pos.node.nodeType !== Node.TEXT_NODE) return false;
     const text = pos.node.nodeValue;
     // The caret can sit on either side of the character that was hit
@@ -1185,21 +1337,31 @@ function pointOnWord(x, y) {
     return false;
 }
 
-// "Click a word to edit": same as pressing the edit hotkey with the mouse over that word
+// "Click a word to edit": same as pressing the edit hotkey with the mouse over that word.
+// Passes the resolved `mesText` and `pos` directly into `trigger` so hit-testing only runs once.
 function tryClickEdit(e) {
     if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !isPlainClick(e)) return;
     const target = e.target;
     if (!(target instanceof Element) || target.closest(INTERACTIVE_IN_TEXT)) return;
-    if (!hoveredMesText(e.clientX, e.clientY) || !pointOnWord(e.clientX, e.clientY)) return;
-    trigger(e.clientX, e.clientY);
+    const mesText = hoveredMesText(e.clientX, e.clientY);
+    if (!mesText) return;
+    const pos = caretFromPoint(e.clientX, e.clientY);
+    if (!pointOnWord(e.clientX, e.clientY, pos)) return;
+    trigger(e.clientX, e.clientY, { mesText, pos });
 }
 
-// The message editor that is open right now, if any
+// The message editor that is open right now, if any (O(1) in the common case)
 function activeEditor() {
-    for (const ta of document.querySelectorAll('#chat .mes_text textarea')) {
-        if (isEditTextarea(ta)) return ta;
+    if (currentEditor?.isConnected) return currentEditor;
+    const ta = document.getElementById('curEditTextarea')
+        ?? document.querySelector('#chat .mes_text textarea.edit_textarea');
+    if (ta && isEditTextarea(ta)) return (currentEditor = ta);
+    if (hasFallbackEditArea) {
+        for (const t of document.querySelectorAll('#chat .mes_text textarea')) {
+            if (knownEditAreas.has(t)) return (currentEditor = t);
+        }
     }
-    return null;
+    return (currentEditor = null);
 }
 
 // "Click outside to save": presses the editor's own save button, so SillyTavern does the
@@ -1228,42 +1390,74 @@ function saveOnOutsideClick(e) {
 // Clicking the checkmark (save) or the X (cancel), SillyTavern's edit button, or (when enabled)
 // a message word / the area outside the editor. Capture phase, so the textarea still exists.
 function onClickCapture(e) {
-    const btn = e.target?.closest?.('.mes_edit_done, .mes_edit_cancel');
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+
+    // Single combined ancestor walk for all message edit buttons
+    const btn = target.closest('.mes_edit_done, .mes_edit_cancel, .mes_edit');
     if (btn) {
+        if (!btn.classList.contains('mes_edit')) {
+            const mes = btn.closest('.mes');
+            const textarea = findEditTextarea(mes);
+            if (!textarea) return;
+            const reason = btn.classList.contains('mes_edit_cancel') ? 'cancel' : 'save';
+            onEditFinishing(mes, textarea, reason, e).catch((err) => console.warn(LOG, err));
+            return;
+        }
+
+        // A pending save/cancel restoration must never override a newer edit session. Also
+        // remember the initial raw value for edits started from SillyTavern's own edit button.
+        finishToken++;
+        editStartedAt = performance.now();
         const mes = btn.closest('.mes');
-        const textarea = findEditTextarea(mes);
-        if (!textarea) return;
-        const reason = btn.matches('.mes_edit_cancel') ? 'cancel' : 'save';
-        onEditFinishing(mes, textarea, reason, e).catch((err) => console.warn(LOG, err));
+        if (!mes) return;
+        const existing = new Set(mes.querySelectorAll('.mes_text textarea'));
+        waitFor(mes, () => {
+            let textarea = findEditTextarea(mes);
+            if (!textarea) {
+                for (const ta of mes.querySelectorAll('.mes_text textarea')) {
+                    if (!existing.has(ta)) {
+                        knownEditAreas.add(ta);
+                        hasFallbackEditArea = true;
+                        currentEditor = ta;
+                        textarea = ta;
+                        break;
+                    }
+                }
+            }
+            if (!textarea) return null;
+            if (!originalEditValues.has(textarea)) originalEditValues.set(textarea, textarea.value);
+            return textarea;
+        }, 1500).catch((err) => console.warn(LOG, 'could not capture edit baseline', err));
         return;
     }
 
-    // A pending save/cancel restoration must never override a newer edit session. Also
-    // remember the initial raw value for edits started from SillyTavern's own edit button.
-    const editBtn = e.target?.closest?.('.mes_edit');
-    if (!editBtn) {
-        // Real mouse clicks only: our own programmatic clicks must not re-enter these
-        const c = cfg();
-        if (!e.isTrusted || !c.enabled) return;
-        if (c.saveOnOutsideClick && saveOnOutsideClick(e)) return;
-        if (c.clickToEdit && !c.clickNeedsDouble) tryClickEdit(e);
-        return;
+    // Real mouse clicks only: our own programmatic clicks must not re-enter these
+    const c = cfg();
+    if (!e.isTrusted || !c.enabled) return;
+    if (c.saveOnOutsideClick && saveOnOutsideClick(e)) return;
+    if (c.clickToEdit && !c.clickNeedsDouble) tryClickEdit(e);
+}
+
+let mouseMoveAttached = false;
+let dblClickAttached = false;
+
+// Dynamically attach/detach listeners that are only needed when specific settings are enabled
+function syncListeners() {
+    const c = cfg();
+    const needMouseMove = !!c.enabled;
+    const needDblClick = !!(c.enabled && c.clickToEdit && c.clickNeedsDouble);
+
+    if (needMouseMove !== mouseMoveAttached) {
+        if (needMouseMove) document.addEventListener('mousemove', onMouseMove, { passive: true });
+        else document.removeEventListener('mousemove', onMouseMove);
+        mouseMoveAttached = needMouseMove;
     }
-    finishToken++;
-    editStartedAt = performance.now();
-    const mes = editBtn.closest('.mes');
-    if (!mes) return;
-    const existing = new Set(mes.querySelectorAll('.mes_text textarea'));
-    waitFor(mes, () => {
-        let textarea = findEditTextarea(mes);
-        if (!textarea) {
-            textarea = [...mes.querySelectorAll('.mes_text textarea')].find((ta) => !existing.has(ta)) ?? null;
-            if (textarea) knownEditAreas.add(textarea);
-        }
-        if (!textarea) return null;
-        if (!originalEditValues.has(textarea)) originalEditValues.set(textarea, textarea.value);
-        return textarea;
-    }, 1500).catch((err) => console.warn(LOG, 'could not capture edit baseline', err));
+    if (needDblClick !== dblClickAttached) {
+        if (needDblClick) document.addEventListener('dblclick', onDblClick, true);
+        else document.removeEventListener('dblclick', onDblClick, true);
+        dblClickAttached = needDblClick;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1367,6 +1561,7 @@ function buildSettingsUI() {
     const bind = (id, key) => {
         $(id).prop('checked', cfg()[key]).on('change', function () {
             cfg()[key] = !!$(this).prop('checked');
+            syncListeners();
             saveSettingsDebounced();
         });
     };
@@ -1402,12 +1597,9 @@ function buildSettingsUI() {
 jQuery(() => {
     loadSettings();
     buildSettingsUI();
-    document.addEventListener('mousemove', onMouseMove, { passive: true });
+    syncListeners();
     document.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('click', onClickCapture, true);
-    document.addEventListener('dblclick', onDblClick, true);
-    // Typing, pasting, cutting, deleting and IME input all go through beforeinput
-    document.addEventListener('beforeinput', onBeforeInput, true);
     console.log(LOG, 'loaded');
 });
