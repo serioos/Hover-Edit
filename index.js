@@ -1377,6 +1377,38 @@ async function postAsCharacter(text, speaker, chatArr) {
     await save?.();
 }
 
+// Tell SillyTavern the send box changed (a real event, so every listener hears it, including
+// the one that remembers unsent text)
+function notifyInput(ta) {
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+// SillyTavern remembers unsent text and puts it back in the send box next session. After posting
+// the text as a character message it must not come back, so remove any stored copy of it.
+// Only values that are exactly the posted text are removed.
+function purgeSavedDraft(text) {
+    const wanted = String(text ?? '').trim();
+    if (!wanted) return;
+    const draftKey = /input|draft|textarea|unsent|restore/i;
+    const matches = (key, val) => typeof val === 'string' && val.trim() === wanted && (wanted.length >= 12 || draftKey.test(key));
+
+    for (const store of [window.localStorage, window.sessionStorage]) {
+        try {
+            for (const key of Object.keys(store)) {
+                if (matches(key, store.getItem(key))) store.removeItem(key);
+            }
+        } catch { /* storage unavailable */ }
+    }
+    // Newer SillyTavern versions keep some UI state in their own account storage
+    import('../../../util/AccountStorage.js').then(({ accountStorage }) => {
+        const state = accountStorage?.getState?.() ?? accountStorage?.state;
+        if (!state || typeof state !== 'object') return;
+        for (const key of Object.keys(state)) {
+            if (matches(key, state[key])) accountStorage.removeItem(key);
+        }
+    }).catch(() => { /* not available in this version */ });
+}
+
 // Posts what is in the send box as a message from the character, without sending anything to
 // the AI. Returns true when it took over the key press.
 function postFromSendBox(e) {
@@ -1406,10 +1438,14 @@ function postFromSendBox(e) {
     e.stopImmediatePropagation();
 
     ta.value = '';
-    $(ta).trigger('input'); // lets SillyTavern resize the box and drop its saved draft
-    postAsCharacter(text, speaker, chatArr).catch((err) => {
+    notifyInput(ta); // lets SillyTavern resize the box and update its saved draft
+    postAsCharacter(text, speaker, chatArr).then(() => {
+        purgeSavedDraft(text);
+        // SillyTavern saves the draft a moment after typing, so check once more shortly after
+        setTimeout(() => { if (ta.value !== text) purgeSavedDraft(text); }, 1500);
+    }).catch((err) => {
         console.error(LOG, err);
-        if (!ta.value) { ta.value = text; $(ta).trigger('input'); } // give the text back
+        if (!ta.value) { ta.value = text; notifyInput(ta); } // give the text back
         window.toastr?.error('Could not post the message. See the console for details.', 'Hover Edit');
     });
     return true;
