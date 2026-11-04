@@ -1,20 +1,25 @@
 // Hover Edit - SillyTavern extension
 // Hover over text in a message, press a hotkey, and jump straight into edit mode
-// with the caret placed exactly where your mouse was. Also has hover hotkeys to copy or
-// delete the whole message under the mouse.
+// with the caret placed exactly where your mouse was. Also: hover hotkeys to copy or delete a
+// message, a hotkey to save an edit as a new swipe, mouse-only editing (click to edit, click
+// outside to save), and a hotkey that posts what is in the send box as the character's message.
 // https://github.com/serioos/Hover-Edit
 
 import { extension_settings } from '../../../extensions.js';
 import { saveSettingsDebounced } from '../../../../script.js';
+// Namespace import: an export that a given SillyTavern version lacks is just undefined
+import * as ST from '../../../../script.js';
 
 const MODULE = 'hover_edit';
 const LOG = '[Hover Edit]';
 
 const HOTKEY_EDIT_DEFAULT = { code: 'KeyE', ctrl: false, alt: true, shift: false, meta: false };
-// SillyTavern already saves an edit on Ctrl/Cmd + Enter by itself.
-const HOTKEY_SAVE_DEFAULT = { code: 'Enter', ctrl: true, alt: false, shift: false, meta: false };
+// SillyTavern also saves an edit on Ctrl/Cmd + Enter by itself; that keeps working alongside this.
+const HOTKEY_SAVE_DEFAULT = { code: 'KeyW', ctrl: false, alt: true, shift: false, meta: false };
 const HOTKEY_COPY_DEFAULT = { code: 'KeyC', ctrl: false, alt: true, shift: false, meta: false };
 const HOTKEY_DELETE_DEFAULT = { code: 'Delete', ctrl: false, alt: true, shift: false, meta: false };
+const HOTKEY_SWIPE_DEFAULT = { code: 'KeyQ', ctrl: false, alt: true, shift: false, meta: false };
+const HOTKEY_POST_DEFAULT = { code: 'Enter', ctrl: false, alt: true, shift: false, meta: false };
 
 // Every rebindable hotkey: where it lives in the settings, its default, and its settings buttons
 const HOTKEY_SLOTS = {
@@ -22,6 +27,8 @@ const HOTKEY_SLOTS = {
     copy: { setting: 'copyHotkey', def: HOTKEY_COPY_DEFAULT, btn: '#hover_edit_copy_hotkey_btn', reset: '#hover_edit_copy_reset_btn', name: 'copy' },
     delete: { setting: 'deleteHotkey', def: HOTKEY_DELETE_DEFAULT, btn: '#hover_edit_delete_hotkey_btn', reset: '#hover_edit_delete_reset_btn', name: 'delete' },
     save: { setting: 'saveHotkey', def: HOTKEY_SAVE_DEFAULT, btn: '#hover_edit_save_hotkey_btn', reset: '#hover_edit_save_reset_btn', name: 'save' },
+    swipe: { setting: 'swipeHotkey', def: HOTKEY_SWIPE_DEFAULT, btn: '#hover_edit_swipe_hotkey_btn', reset: '#hover_edit_swipe_reset_btn', name: 'save as new swipe' },
+    post: { setting: 'postHotkey', def: HOTKEY_POST_DEFAULT, btn: '#hover_edit_post_hotkey_btn', reset: '#hover_edit_post_reset_btn', name: 'post as character' },
 };
 
 const defaultSettings = {
@@ -30,24 +37,28 @@ const defaultSettings = {
     scrollOnDone: true,        // after an edit is saved or canceled, scroll to where the caret was
     highlight: true,           // highlight the word at the caret (entering, saving, canceling)
     reopenCollapsed: true,     // after an edit, reopen a collapsed <details> block that holds the caret
-    clickToEdit: false,        // click a word in a message to edit it (same as the edit hotkey)
-    clickNeedsDouble: false,   // ...but only on a double click
-    saveOnOutsideClick: false, // click outside the message editor to save the edit
+    clickToEdit: true,         // click a word in a message to edit it (same as the edit hotkey)
+    clickNeedsDouble: true,    // ...but only on a double click
+    saveOnOutsideClick: true,  // click outside the message editor to save the edit
     confirmDelete: true,       // ask before the delete hotkey removes a message
     hotkey: { ...HOTKEY_EDIT_DEFAULT },
     saveHotkey: { ...HOTKEY_SAVE_DEFAULT },
     copyHotkey: { ...HOTKEY_COPY_DEFAULT },
     deleteHotkey: { ...HOTKEY_DELETE_DEFAULT },
+    swipeHotkey: { ...HOTKEY_SWIPE_DEFAULT },
+    postHotkey: { ...HOTKEY_POST_DEFAULT },
 };
 
 let lastX = 0;
 let lastY = 0;
-let capturing = null;     // null | 'edit' | 'copy' | 'delete' | 'save'
+let capturing = null;     // null | 'edit' | 'copy' | 'delete' | 'save' | 'swipe' | 'post'
 let busy = false;         // guards against double triggers while entering edit mode
 let lastDown = null;      // { x, y, target } of the latest primary pointer press
 let editStartedAt = 0;    // performance.now() when an edit session was last started
 let currentEditor = null; // cached reference to the currently open message edit textarea
 let hasFallbackEditArea = false;
+let internalFinish = false; // true while our own programmatic save/cancel click runs (skip the click hook)
+let swipeSaving = false;    // guards against double triggers of the save-as-new-swipe hotkey
 
 const CLICK_SLOP = 5;           // px a press may move and still count as a click (not a drag)
 const OUTSIDE_SAVE_GRACE = 400; // ms after an edit starts during which outside clicks are ignored
@@ -111,6 +122,8 @@ function loadSettings() {
     s.saveHotkey = Object.assign({}, defaultSettings.saveHotkey, s.saveHotkey);
     s.copyHotkey = Object.assign({}, defaultSettings.copyHotkey, s.copyHotkey);
     s.deleteHotkey = Object.assign({}, defaultSettings.deleteHotkey, s.deleteHotkey);
+    s.swipeHotkey = Object.assign({}, defaultSettings.swipeHotkey, s.swipeHotkey);
+    s.postHotkey = Object.assign({}, defaultSettings.postHotkey, s.postHotkey);
     extension_settings[MODULE] = s;
 }
 
@@ -1103,13 +1116,43 @@ async function copyHovered(x = lastX, y = lastY) {
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeHtml = (str) => String(str).replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
 
+// SillyTavern removes only the current swipe when the last character message has several
+function isSwipeOnlyDelete(mes) {
+    const chat = getChatArray();
+    const id = Number(mes.getAttribute('mesid'));
+    const msg = chat?.[id];
+    return !!msg && Array.isArray(msg.swipes) && msg.swipes.length > 1 && !msg.is_user && id === chat.length - 1;
+}
+
+// Deletes just the swipe that is showing, using SillyTavern's own swipe deletion (the same one
+// behind /swipedel), so the message itself stays.
+async function deleteCurrentSwipe(mes) {
+    // A message that is open in the editor is closed without saving first
+    if (findEditTextarea(mes)) {
+        const cancelBtn = mes.querySelector('.mes_edit_cancel');
+        if (cancelBtn) {
+            internalFinish = true;
+            try { cancelBtn.click(); } finally { internalFinish = false; }
+        }
+    }
+    currentEditor = null;
+    if (typeof ST.deleteSwipe === 'function') {
+        await ST.deleteSwipe();
+        return;
+    }
+    const run = window.SillyTavern?.getContext?.().executeSlashCommandsWithOptions;
+    if (typeof run === 'function') {
+        await run('/swipedel');
+        return;
+    }
+    window.toastr?.warning('This SillyTavern version has no way for Hover Edit to delete a single swipe.', 'Hover Edit');
+}
+
 async function confirmDeletion(mes) {
     const id = Number(mes.getAttribute('mesid'));
     const chat = getChatArray();
     const msg = chat?.[id];
-    // SillyTavern removes only the current swipe when the last character message has several
-    const swipeOnly = !!msg && Array.isArray(msg.swipes) && msg.swipes.length > 1
-        && !msg.is_user && id === chat.length - 1;
+    const swipeOnly = isSwipeOnlyDelete(mes);
     const what = swipeOnly ? 'swipe' : 'message';
     let preview = (typeof msg?.mes === 'string' ? msg.mes : (mes.querySelector('.mes_text')?.textContent ?? ''))
         .replace(/\s+/g, ' ').trim();
@@ -1135,6 +1178,12 @@ async function deleteAtPoint(x, y) {
 
     // The chat can change while the popup is open
     if (!mes.isConnected || mes.getAttribute('mesid') !== mesId) return;
+
+    // Last character message with several swipes: delete only the swipe that is showing
+    if (isSwipeOnlyDelete(mes)) {
+        await deleteCurrentSwipe(mes);
+        return;
+    }
 
     // SillyTavern's delete button works on the message that is open in the editor, so enter
     // edit mode first (unless the message is being edited already).
@@ -1190,6 +1239,182 @@ async function deleteHovered(x = lastX, y = lastY) {
     }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Save the edit as a new swipe                                        */
+/* ------------------------------------------------------------------ */
+
+function cloneExtra(extra) {
+    let copy;
+    try { copy = structuredClone(extra ?? {}); } catch { copy = { ...(extra ?? {}) }; }
+    delete copy.token_count; // the text changed, so a cached count would be wrong
+    return copy;
+}
+
+// Adds the editor's current text to the message as a NEW swipe (and makes it the current one),
+// leaving the swipe that was being edited exactly as it was. Character messages only, since
+// SillyTavern has no swipes for user messages.
+async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
+    if (swipeSaving) return;
+    const chatArr = ST.chat ?? getChatArray();
+    const mesId = Number(mes.getAttribute('mesid'));
+    const msg = chatArr?.[mesId];
+    if (!msg) { window.toastr?.warning('Could not find this message in the chat.', 'Hover Edit'); return; }
+    if (msg.is_user || msg.is_system) {
+        window.toastr?.warning('Only character messages can have swipes.', 'Hover Edit');
+        return;
+    }
+    const newText = textarea.value;
+    if (newText === msg.mes) {
+        window.toastr?.info('Nothing was changed, so there is no new swipe to make.', 'Hover Edit');
+        return;
+    }
+    const cancelBtn = mes.querySelector('.mes_edit_cancel');
+    if (!cancelBtn) return;
+
+    swipeSaving = true;
+    try {
+        // Scroll back / highlight like a normal save: the new swipe holds the text you edited.
+        onEditFinishing(mes, textarea, 'save', initialEvent).catch((err) => console.warn(LOG, err));
+
+        // Make sure the message has a consistent swipe list before adding to it
+        if (!Array.isArray(msg.swipes) || !msg.swipes.length) {
+            msg.swipes = [msg.mes];
+            msg.swipe_id = 0;
+        }
+        if (!Array.isArray(msg.swipe_info)) msg.swipe_info = [];
+        const cur = Number.isInteger(msg.swipe_id) && msg.swipe_id >= 0 && msg.swipe_id < msg.swipes.length ? msg.swipe_id : 0;
+        while (msg.swipe_info.length < msg.swipes.length) {
+            msg.swipe_info.push({ send_date: msg.send_date, gen_started: msg.gen_started, gen_finished: msg.gen_finished, extra: {} });
+        }
+        // The live message data belongs to the swipe being left: keep it with that swipe
+        msg.swipe_info[cur] = { ...(msg.swipe_info[cur] ?? {}), extra: cloneExtra(msg.extra) };
+
+        const sendDate = ST.getMessageTimeStamp?.() ?? new Date().toISOString();
+        msg.swipes.push(newText);
+        msg.swipe_info.push({ send_date: sendDate, extra: cloneExtra(msg.extra) });
+        msg.swipe_id = msg.swipes.length - 1;
+        msg.mes = newText;
+        msg.send_date = sendDate;
+        msg.extra = cloneExtra(msg.extra);
+        delete msg.gen_started;
+        delete msg.gen_finished;
+
+        // Close the editor with SillyTavern's own cancel button (it re-renders from the data
+        // above, which now holds the new swipe), then re-render once more to be certain.
+        internalFinish = true;
+        try { cancelBtn.click(); } finally { internalFinish = false; }
+        try { ST.updateMessageBlock?.(mesId, msg); } catch (err) { console.warn(LOG, 're-render failed', err); }
+
+        const counter = mes.querySelector('.swipes-counter');
+        if (counter) counter.textContent = `${msg.swipe_id + 1}\u200b/\u200b${msg.swipes.length}`;
+        if (mesId === chatArr.length - 1) { try { ST.showSwipeButtons?.(); } catch { /* cosmetic */ } }
+
+        try { await ST.eventSource?.emit(ST.event_types?.MESSAGE_SWIPED, mesId); } catch (err) { console.warn(LOG, err); }
+        const save = ST.saveChatConditional ?? window.SillyTavern?.getContext?.().saveChat;
+        await save?.();
+        window.toastr?.success(`Saved as swipe ${msg.swipe_id + 1}/${msg.swipes.length}.`, 'Hover Edit');
+    } catch (err) {
+        console.error(LOG, err);
+        window.toastr?.error('Could not save the edit as a new swipe. See the console for details.', 'Hover Edit');
+    } finally {
+        swipeSaving = false;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Post the send box text as the character's message                   */
+/* ------------------------------------------------------------------ */
+
+// Who "speaks" the posted message: the open character, or in a group chat the character who
+// spoke last. Returns null when that can't be worked out.
+function postSpeaker(ctx, chatArr) {
+    if (ctx.groupId) {
+        for (let i = chatArr.length - 1; i >= 0; i--) {
+            const m = chatArr[i];
+            if (m && !m.is_user && !m.is_system && m.name) {
+                return { name: m.name, original_avatar: m.original_avatar, force_avatar: m.force_avatar };
+            }
+        }
+        return null;
+    }
+    if (ctx.characterId === undefined || ctx.characterId === null) return null;
+    const ch = ctx.characters?.[ctx.characterId];
+    const name = ctx.name2 ?? ch?.name;
+    return name ? { name } : null;
+}
+
+async function postAsCharacter(text, speaker, chatArr) {
+    const sendDate = ST.getMessageTimeStamp?.() ?? new Date().toISOString();
+    const msg = {
+        name: speaker.name,
+        is_user: false,
+        is_system: false,
+        send_date: sendDate,
+        mes: text,
+        extra: {},
+        swipe_id: 0,
+        swipes: [text],
+        swipe_info: [{ send_date: sendDate, extra: {} }],
+    };
+    if (speaker.original_avatar) msg.original_avatar = speaker.original_avatar;
+    if (speaker.force_avatar) msg.force_avatar = speaker.force_avatar;
+
+    // Same steps as a normal character reply: add, announce, render, announce, save
+    chatArr.push(msg);
+    const id = chatArr.length - 1;
+    try {
+        await ST.eventSource?.emit(ST.event_types?.MESSAGE_RECEIVED, id, 'extension');
+        ST.addOneMessage(msg);
+        await ST.eventSource?.emit(ST.event_types?.CHARACTER_MESSAGE_RENDERED, id, 'extension');
+    } catch (err) {
+        // Don't leave a message in the chat data that never made it onto the screen
+        const at = chatArr.lastIndexOf(msg);
+        if (at !== -1) chatArr.splice(at, 1);
+        throw err;
+    }
+    const save = ST.saveChatConditional ?? window.SillyTavern?.getContext?.().saveChat;
+    await save?.();
+}
+
+// Posts what is in the send box as a message from the character, without sending anything to
+// the AI. Returns true when it took over the key press.
+function postFromSendBox(e) {
+    const ta = document.getElementById('send_textarea');
+    if (!ta) return false;
+    const text = ta.value ?? '';
+    if (!text.trim()) {
+        window.toastr?.info('Type something in the send box first.', 'Hover Edit');
+        return true;
+    }
+
+    let ctx;
+    try { ctx = window.SillyTavern.getContext(); } catch { ctx = null; }
+    const chatArr = ST.chat ?? ctx?.chat;
+    if (!ctx || !Array.isArray(chatArr) || typeof ST.addOneMessage !== 'function') {
+        console.warn(LOG, 'missing SillyTavern functions', { ctx: !!ctx, chat: Array.isArray(chatArr), addOneMessage: typeof ST.addOneMessage });
+        window.toastr?.warning('This SillyTavern version does not expose what Hover Edit needs to post a message.', 'Hover Edit');
+        return false;
+    }
+    const speaker = postSpeaker(ctx, chatArr);
+    if (!speaker) {
+        window.toastr?.warning('Could not tell which character should post this. Open a character chat (in a group chat, a character has to have spoken first).', 'Hover Edit');
+        return false;
+    }
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    ta.value = '';
+    $(ta).trigger('input'); // lets SillyTavern resize the box and drop its saved draft
+    postAsCharacter(text, speaker, chatArr).catch((err) => {
+        console.error(LOG, err);
+        if (!ta.value) { ta.value = text; $(ta).trigger('input'); } // give the text back
+        window.toastr?.error('Could not post the message. See the console for details.', 'Hover Edit');
+    });
+    return true;
+}
+
 // What each action hotkey needs under the mouse, and what it does
 const HOTKEY_ACTIONS = [
     { setting: 'hotkey', canRun: (x, y) => !!hoveredMesText(x, y), run: () => trigger() },
@@ -1225,6 +1450,14 @@ function handleEditorKey(e) {
         }
     }
 
+    // Save as a new swipe (keeps the swipe being edited as it was)
+    if (c.enabled && !e.repeat && hotkeyMatches(e, c.swipeHotkey)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        saveEditAsNewSwipe(mes, ta, e);
+        return true;
+    }
+
     // Cancel (Esc) and SillyTavern's own Ctrl/Cmd + Enter save: SillyTavern does the work,
     // we only remember where the caret is so we can take you back to it afterwards.
     if (e.key === 'Escape') {
@@ -1252,10 +1485,10 @@ function onKeyDown(e) {
             refreshHotkeyButtons();
             return;
         }
-        // The save hotkey is pressed while typing, so anything that types (letters, Enter, Space,
+        // The save hotkeys are pressed while typing, so anything that types (letters, Enter, Space,
         // Shift + key...) would break typing. Only Ctrl/Alt/Meta combos and F-keys are safe.
-        if (capturing === 'save' && !e.ctrlKey && !e.altKey && !e.metaKey && !/^F\d{1,2}$/.test(e.code)) {
-            window.toastr?.warning('The save hotkey needs Ctrl, Alt or Meta (or a non-typing key like F2).', 'Hover Edit');
+        if ((capturing === 'save' || capturing === 'swipe' || capturing === 'post') && !e.ctrlKey && !e.altKey && !e.metaKey && !/^F\d{1,2}$/.test(e.code)) {
+            window.toastr?.warning('Hotkeys used while editing need Ctrl, Alt or Meta (or a non-typing key like F2).', 'Hover Edit');
             return;
         }
         const clash = Object.entries(HOTKEY_SLOTS)
@@ -1270,6 +1503,10 @@ function onKeyDown(e) {
         refreshHotkeyButtons();
         return;
     }
+
+    // "Post as character" hotkey: in the send box, whatever the connection status is
+    if (e.target?.id === 'send_textarea' && e.isTrusted && !e.repeat && !e.isComposing && cfg().enabled
+        && hotkeyMatches(e, cfg().postHotkey) && postFromSendBox(e)) return;
 
     if (isEditTextarea(e.target) && handleEditorKey(e)) return;
 
@@ -1396,6 +1633,7 @@ function onClickCapture(e) {
     // Single combined ancestor walk for all message edit buttons
     const btn = target.closest('.mes_edit_done, .mes_edit_cancel, .mes_edit');
     if (btn) {
+        if (internalFinish) return; // our own save-as-new-swipe is handling the scroll / highlight
         if (!btn.classList.contains('mes_edit')) {
             const mes = btn.closest('.mes');
             const textarea = findEditTextarea(mes);
@@ -1549,9 +1787,25 @@ function buildSettingsUI() {
                     <small>Save hotkey (while editing a message):</small>
                     <div style="display:flex; gap:6px; margin-top:4px;">
                         <div id="hover_edit_save_hotkey_btn" class="menu_button hover_edit_hotkey_btn" style="flex:1;"></div>
-                        <div id="hover_edit_save_reset_btn" class="menu_button" title="Reset to Ctrl + Enter">Reset</div>
+                        <div id="hover_edit_save_reset_btn" class="menu_button" title="Reset to ${hotkeyLabel(HOTKEY_SAVE_DEFAULT)}">Reset</div>
                     </div>
                     <small id="hover_edit_save_note" style="opacity:0.7; display:block; margin-top:4px;"></small>
+                </div>
+                <div style="margin-top:8px;">
+                    <small>Save as new swipe hotkey (while editing a character message):</small>
+                    <div style="display:flex; gap:6px; margin-top:4px;">
+                        <div id="hover_edit_swipe_hotkey_btn" class="menu_button hover_edit_hotkey_btn" style="flex:1;"></div>
+                        <div id="hover_edit_swipe_reset_btn" class="menu_button" title="Reset to ${hotkeyLabel(HOTKEY_SWIPE_DEFAULT)}">Reset</div>
+                    </div>
+                    <small style="opacity:0.7; display:block; margin-top:4px;">Adds your edited text as a new swipe of the same message and switches to it. The swipe you were editing stays as it was.</small>
+                </div>
+                <div style="margin-top:8px;">
+                    <small>Post as character hotkey (while typing in the send box):</small>
+                    <div style="display:flex; gap:6px; margin-top:4px;">
+                        <div id="hover_edit_post_hotkey_btn" class="menu_button hover_edit_hotkey_btn" style="flex:1;"></div>
+                        <div id="hover_edit_post_reset_btn" class="menu_button" title="Reset to ${hotkeyLabel(HOTKEY_POST_DEFAULT)}">Reset</div>
+                    </div>
+                    <small style="opacity:0.7; display:block; margin-top:4px;">Posts what is in the send box as a message from the character, right away, without sending anything to the AI. Works whatever the connection status is.</small>
                 </div>
             </div>
         </div>
