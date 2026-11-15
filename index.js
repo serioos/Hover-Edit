@@ -51,24 +51,30 @@ const defaultSettings = {
 
 let lastX = 0;
 let lastY = 0;
-let capturing = null;     // null | 'edit' | 'copy' | 'delete' | 'save' | 'swipe' | 'post'
-let busy = false;         // guards against double triggers while entering edit mode
-let lastDown = null;      // { x, y, target } of the latest primary pointer press
-let editStartedAt = 0;    // performance.now() when an edit session was last started
-let currentEditor = null; // cached reference to the currently open message edit textarea
+let capturing = null;        // null | 'edit' | 'copy' | 'delete' | 'save' | 'swipe' | 'post'
+let busy = false;            // guards against double triggers while entering edit mode or deleting
+let lastDown = null;         // { x, y, editorRef } of the latest primary pointer press
+let editStartedAt = 0;       // performance.now() when an edit session was last started
+let lastOutsideSaveAt = 0;   // performance.now() when saveOnOutsideClick last triggered
+let currentEditor = null;    // cached reference to the currently open message edit textarea
 let hasFallbackEditArea = false;
-let internalFinish = false; // true while our own programmatic save/cancel click runs (skip the click hook)
-let swipeSaving = false;    // guards against double triggers of the save-as-new-swipe hotkey
+let internalFinish = false;  // true while our own programmatic cancel/save click runs
+let internalEditClick = false; // true while our own programmatic .mes_edit click runs
+let swipeSaving = false;     // guards against double triggers of the save-as-new-swipe hotkey
+let cachedTokenCounter;      // undefined = unresolved, null = unavailable, function = counter
 
-const CLICK_SLOP = 5;           // px a press may move and still count as a click (not a drag)
-const OUTSIDE_SAVE_GRACE = 400; // ms after an edit starts during which outside clicks are ignored
+const CLICK_SLOP = 5;             // px a press may move and still count as a click (not a drag)
+const OUTSIDE_SAVE_GRACE = 400;   // ms after an edit starts during which outside clicks are ignored
+const DOUBLE_AFTER_SAVE_MS = 500; // ms after an outside-save during which dblclick is suppressed
+const TOKEN_COUNT_WAIT_MS = 150;  // max ms to wait before rendering when counting tokens asynchronously
 
 // Things inside a message that have their own click behavior: never turn those into an edit
 const INTERACTIVE_IN_TEXT = 'a, button, input, select, textarea, summary, label, img, video, audio, canvas, iframe, svg, '
     + '[onclick], [role="button"], [contenteditable="true"], .code-copy, .mes_img_container';
-// Clicks here never count as "outside the editor": message buttons (SillyTavern handles them) and popups
-const KEEP_EDITING = '.mes_buttons, .mes_edit_buttons, .extraMesButtons, dialog, .popup, #toast-container, '
-    + '.swal2-container, .ui-dialog, .ui-autocomplete, .select2-container, .select2-dropdown';
+// Clicks here never count as "outside the editor": message buttons, popups, and our own settings
+const KEEP_EDITING = '.mes_buttons, .mes_edit_buttons, .extraMesButtons, .hover_edit_settings, '
+    + 'dialog, .popup, #toast-container, .swal2-container, .ui-dialog, .ui-autocomplete, '
+    + '.select2-container, .select2-dropdown';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -110,6 +116,117 @@ function findMessageById(chat, mesId) {
     if (!chat || mesId === null || mesId === undefined) return null;
     const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(mesId)) : String(mesId).replace(/["\\]/g, '\\$&');
     return chat.querySelector(`.mes[mesid="${escaped}"]`);
+}
+
+// Safe numeric mesid parser: avoids Number(null) / Number('') evaluating to 0
+function getMesId(mes) {
+    const raw = mes?.getAttribute?.('mesid');
+    if (raw === null || raw === undefined || raw === '') return -1;
+    const id = Number(raw);
+    return Number.isInteger(id) && id >= 0 ? id : -1;
+}
+
+// Scrolls `#chat` immediately regardless of CSS `scroll-behavior: smooth`
+function scrollChatBy(chat, delta) {
+    if (!chat || !delta) return;
+    if (typeof chat.scrollTo === 'function') {
+        try {
+            chat.scrollTo({ top: chat.scrollTop + delta, behavior: 'instant' });
+            return;
+        } catch { /* older browser fallback */ }
+    }
+    chat.scrollTop += delta;
+}
+
+/* ------------------------------------------------------------------ */
+/* Token counting                                                      */
+/* ------------------------------------------------------------------ */
+
+async function resolveTokenCounter() {
+    if (cachedTokenCounter !== undefined) return cachedTokenCounter;
+    const ctx = window.SillyTavern?.getContext?.();
+    if (typeof ctx?.getTokenCountAsync === 'function') return (cachedTokenCounter = ctx.getTokenCountAsync);
+    if (typeof ST.getTokenCountAsync === 'function') return (cachedTokenCounter = ST.getTokenCountAsync);
+    try {
+        const mod = await import('../../../tokenizers.js');
+        if (typeof mod?.getTokenCountAsync === 'function') return (cachedTokenCounter = mod.getTokenCountAsync);
+        if (typeof mod?.getTokenCount === 'function') return (cachedTokenCounter = mod.getTokenCount);
+    } catch { /* older SillyTavern version without scripts/tokenizers.js */ }
+    if (typeof ctx?.getTokenCount === 'function') return (cachedTokenCounter = ctx.getTokenCount);
+    return (cachedTokenCounter = null);
+}
+
+async function countMessageTokens(text) {
+    if (!text) return null;
+    try {
+        const fn = await resolveTokenCounter();
+        if (!fn) return null;
+        const count = await fn(text, 0);
+        return Number.isFinite(count) && count > 0 ? Math.round(count) : null;
+    } catch (err) {
+        console.warn(LOG, 'could not count tokens', err);
+        return null;
+    }
+}
+
+async function refreshMessageTokenCount(id) {
+    const chatArr = ST.chat ?? getChatArray();
+    const msg = chatArr?.[id];
+    if (!msg || typeof msg.mes !== 'string') return;
+
+    const editedText = msg.mes;
+    const expectedSwipe = msg.swipe_id;
+    const prevCount = msg.extra?.token_count;
+
+    const counter = await resolveTokenCounter();
+    if (!counter) return;
+
+    let count = null;
+    try {
+        const raw = await counter(editedText, 0);
+        count = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+    } catch (err) {
+        console.warn(LOG, 'could not count tokens', err);
+        return;
+    }
+
+    // Abort if chat switched, message changed/deleted, or user swiped while counting
+    const curChat = ST.chat ?? getChatArray();
+    if (curChat?.[id] !== msg || msg.mes !== editedText || msg.swipe_id !== expectedSwipe) return;
+
+    if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
+    if (count !== null) msg.extra.token_count = count;
+    else delete msg.extra.token_count;
+
+    // Keep the active swipe's swipe_info entry in sync so swiping away and back preserves it
+    if (Array.isArray(msg.swipes) && Array.isArray(msg.swipe_info)) {
+        const cur = Number.isInteger(msg.swipe_id) && msg.swipe_id >= 0 && msg.swipe_id < msg.swipes.length ? msg.swipe_id : 0;
+        const info = msg.swipe_info[cur];
+        if (info && typeof info === 'object') {
+            if (!info.extra || typeof info.extra !== 'object') info.extra = {};
+            if (count !== null) info.extra.token_count = count;
+            else delete info.extra.token_count;
+        }
+    }
+
+    const mesEl = findMessageById(document.getElementById('chat'), id);
+    const tokEl = mesEl?.querySelector('.tokenCounterDisplay');
+    if (tokEl) tokEl.textContent = count !== null ? `${count}t` : '';
+
+    if (count !== prevCount) {
+        const ctx = window.SillyTavern?.getContext?.();
+        const save = ST.saveChatDebounced ?? ctx?.saveChatDebounced ?? ST.saveChatConditional ?? ctx?.saveChat;
+        await save?.();
+    }
+}
+
+function onMessageEdited(mesId) {
+    if (!cfg().enabled) return;
+    const id = Number(mesId);
+    if (!Number.isInteger(id) || id < 0) return;
+    // Defer one microtask so other MESSAGE_EDITED listeners finish first and
+    // SillyTavern's messageEditDone() is never blocked by slow/remote tokenizers.
+    Promise.resolve().then(() => refreshMessageTokenCount(id));
 }
 
 /* ------------------------------------------------------------------ */
@@ -171,6 +288,10 @@ const MODIFIER_CODES = new Set([
     'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight',
 ]);
 
+const NON_BINDABLE_CODES = new Set([
+    'CapsLock', 'NumLock', 'ScrollLock', 'Pause', 'ContextMenu', 'PrintScreen',
+]);
+
 /* ------------------------------------------------------------------ */
 /* Text mapping: rendered text -> raw markdown text                    */
 /* ------------------------------------------------------------------ */
@@ -179,20 +300,21 @@ const KEEP = /[\p{L}\p{N}]/u;
 const WORDCH = /[\p{L}\p{N}\p{M}]/u;
 
 // Precomputed ASCII lookup tables for O(1) branching and lowercasing
+// Underscore ('_') is deliberately NOT in ASCII_WORD: isWordAt() allows it only between
+// word chars (snake_case), so _italic_ / __bold__ selections exclude Markdown underscores.
 const ASCII_KEEP = new Array(128).fill('');
 const ASCII_WORD = new Uint8Array(128);
 for (let c = 48; c <= 57; c++) { ASCII_KEEP[c] = String.fromCharCode(c); ASCII_WORD[c] = 1; }
 for (let c = 65; c <= 90; c++) { ASCII_KEEP[c] = String.fromCharCode(c + 32); ASCII_WORD[c] = 1; }
 for (let c = 97; c <= 122; c++) { ASCII_KEEP[c] = String.fromCharCode(c); ASCII_WORD[c] = 1; }
-ASCII_WORD[95] = 1; // '_'
 
 // Sticky regexes: they only match exactly at lastIndex.
-// HTML tag (attributes may span lines and contain quoted ">"); <https://autolinks> are NOT tags
-const RE_TAG = /<\/?(?![a-zA-Z][a-zA-Z0-9+.\-]{1,31}:[^\s>]*>)[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">]){0,2000}>/y;
-const RE_MACRO = /\{\{[^}\n]*\}\}/y;
+// HTML tag (attributes may span lines and contain quoted ">"); <https://autolinks> and
+// <user@email.com> autolinks are NOT HTML tags.
+const RE_TAG = /<\/?(?![a-zA-Z][a-zA-Z0-9+.\-]{1,31}:[^\s>]*>)(?![^\s<>"]+@[^\s<>"]+>)[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">]){0,2000}>/y;
+// Allows single '}' inside macros (e.g. JSON arguments) without breaking on the first brace
+const RE_MACRO = /\{\{(?:[^}\n]|\}(?!\}))*\}\}/y;
 const RE_ENTITY = /&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});/y;
-const RE_FENCE_BT = /`{3,}[^`\n]*(?:\n|$)/y;   // ```json  (info string can't contain backticks)
-const RE_FENCE_TILDE = /~{3,}[^\n]*(?:\n|$)/y;
 
 function sticky(re, str, i) {
     re.lastIndex = i;
@@ -237,6 +359,69 @@ function atLineStart(str, i) {
     return j === 0 || str.charCodeAt(j - 1) === 10;
 }
 
+function isEscaped(str, i) {
+    let slashes = 0;
+    while (i - 1 - slashes >= 0 && str.charCodeAt(i - 1 - slashes) === 92) slashes++;
+    return (slashes & 1) === 1;
+}
+
+function matchFenceOpen(str, i, ch) {
+    let len = 1;
+    while (str.charCodeAt(i + len) === ch) len++;
+    if (len < 3) return null;
+    const nl = str.indexOf('\n', i + len);
+    const lineEnd = nl === -1 ? str.length : nl + 1;
+    if (ch === 96) {
+        // CommonMark: backtick fence info strings cannot contain backticks (otherwise inline code)
+        const bt = str.indexOf('`', i + len);
+        if (bt !== -1 && bt < lineEnd) return null;
+    }
+    return { char: ch, len, next: lineEnd };
+}
+
+function matchFenceClose(str, i, fenceChar, fenceLen) {
+    let len = 0;
+    while (str.charCodeAt(i + len) === fenceChar) len++;
+    if (len < fenceLen) return -1;
+    const nl = str.indexOf('\n', i + len);
+    const lineContentEnd = nl === -1 ? str.length : nl;
+    for (let k = i + len; k < lineContentEnd; k++) {
+        const cc = str.charCodeAt(k);
+        if (cc !== 32 && cc !== 9 && cc !== 13) return -1;
+    }
+    return nl === -1 ? str.length : nl + 1;
+}
+
+function findInlineCodeEnd(str, i) {
+    let openLen = 1;
+    while (str.charCodeAt(i + openLen) === 96) openLen++;
+    const lim = Math.min(str.length, i + 4000);
+    for (let j = i + openLen; j < lim;) {
+        const ch = str.charCodeAt(j);
+        if (ch === 10) {
+            // Stop at blank line (inline code spans cannot cross paragraph boundaries)
+            let k = j + 1;
+            while (k < lim) {
+                const wc = str.charCodeAt(k);
+                if (wc === 10) return -1;
+                if (wc !== 32 && wc !== 9 && wc !== 13) break;
+                k++;
+            }
+            j++;
+            continue;
+        }
+        if (ch === 96) {
+            let closeLen = 1;
+            while (str.charCodeAt(j + closeLen) === 96) closeLen++;
+            if (closeLen === openLen) return j + closeLen;
+            j += closeLen;
+            continue;
+        }
+        j++;
+    }
+    return -1;
+}
+
 const keepCache = new Map();
 const wordCache = new Map();
 
@@ -267,15 +452,17 @@ function isWordCodePoint(cp) {
 // symbols, quotes, whitespace differences, <br> vs newlines, etc.
 // For raw text, things that never show up as rendered text are skipped as well: HTML tags and
 // comments, {{macros}}, entities, code fence lines (```json), and link / image targets.
-// Inside code fences only macros are skipped, because everything else renders literally there.
+// Inside fenced or inline code, HTML/entities/links render literally and only macros are skipped.
 // If `splitOffset >= 0` is given, also counts how many normalized characters came from indices
 // `< splitOffset` and where the last kept character before `splitOffset` ended.
 function normalize(str, isRaw = false, withMap = true, splitOffset = -1) {
     let text = '';
     const n = str.length;
-    const map = withMap ? new Int32Array(n) : null;
+    let map = withMap ? new Int32Array(n) : null;
     let mLen = 0;
-    let inFence = false;
+    let fenceChar = 0;
+    let fenceLen = 0;
+    let inlineCodeEnd = 0;
     let splitCount = 0;
     let lastKeptEnd = 0;
 
@@ -286,7 +473,14 @@ function normalize(str, isRaw = false, withMap = true, splitOffset = -1) {
             const ch = ASCII_KEEP[c];
             if (ch) {
                 text += ch;
-                if (map) map[mLen++] = i;
+                if (map) {
+                    if (mLen >= map.length) {
+                        const grown = new Int32Array(map.length * 2 || 16);
+                        grown.set(map);
+                        map = grown;
+                    }
+                    map[mLen++] = i;
+                }
                 if (i < splitOffset) {
                     splitCount++;
                     lastKeptEnd = i + 1;
@@ -295,18 +489,27 @@ function normalize(str, isRaw = false, withMap = true, splitOffset = -1) {
                 continue;
             }
             if (isRaw) {
+                if ((c === 96 || c === 126) && atLineStart(str, i)) { // ` or ~
+                    if (fenceChar === 0) {
+                        const open = matchFenceOpen(str, i, c);
+                        if (open) { fenceChar = open.char; fenceLen = open.len; inlineCodeEnd = 0; i = open.next; continue; }
+                    } else if (c === fenceChar) {
+                        const closeEnd = matchFenceClose(str, i, fenceChar, fenceLen);
+                        if (closeEnd !== -1) { fenceChar = 0; fenceLen = 0; i = closeEnd; continue; }
+                    }
+                }
+                if (fenceChar === 0 && c === 96 && i >= inlineCodeEnd && !isEscaped(str, i)) {
+                    const end = findInlineCodeEnd(str, i);
+                    if (end !== -1) inlineCodeEnd = end;
+                }
                 let next = -1;
                 if (c === 123) { // {
                     if (str.charCodeAt(i + 1) === 123) next = sticky(RE_MACRO, str, i);
-                } else if (!inFence) {
+                } else if (fenceChar === 0 && i >= inlineCodeEnd) {
                     if (c === 60) next = skipTag(str, i);                                           // <
                     else if (c === 38) next = sticky(RE_ENTITY, str, i);                            // &
                     else if (c === 93 && str.charCodeAt(i + 1) === 40) next = skipLinkDest(str, i); // ](
                     else if (c === 33 && str.charCodeAt(i + 1) === 91) next = skipImage(str, i);    // ![
-                }
-                if ((c === 96 || c === 126) && atLineStart(str, i)) { // ` or ~
-                    const f = sticky(c === 96 ? RE_FENCE_BT : RE_FENCE_TILDE, str, i);
-                    if (f !== -1) { inFence = !inFence; i = f; continue; }
                 }
                 if (next !== -1) { i = next; continue; }
             }
@@ -315,31 +518,31 @@ function normalize(str, isRaw = false, withMap = true, splitOffset = -1) {
         }
 
         // Only decode surrogate pairs when `c` is in the high-surrogate range
+        let step = 1;
+        let v;
         if (c >= 0xD800 && c <= 0xDBFF) {
             const cp = str.codePointAt(i);
-            const step = cp > 0xFFFF ? 2 : 1;
-            const v = keepChar(cp);
-            if (v) {
-                text += v;
-                if (map) for (let j = 0; j < v.length; j++) map[mLen++] = i;
-                if (i < splitOffset) {
-                    splitCount += v.length;
-                    lastKeptEnd = Math.min(splitOffset, i + step);
-                }
-            }
-            i += step;
+            step = cp > 0xFFFF ? 2 : 1;
+            v = keepChar(cp);
         } else {
-            const v = keepChar(c);
-            if (v) {
-                text += v;
-                if (map) for (let j = 0; j < v.length; j++) map[mLen++] = i;
-                if (i < splitOffset) {
-                    splitCount += v.length;
-                    lastKeptEnd = i + 1;
-                }
-            }
-            i++;
+            v = keepChar(c);
         }
+        if (v) {
+            text += v;
+            if (map) {
+                if (mLen + v.length > map.length) {
+                    const grown = new Int32Array(Math.max(map.length * 2, mLen + v.length));
+                    grown.set(map);
+                    map = grown;
+                }
+                for (let j = 0; j < v.length; j++) map[mLen++] = i;
+            }
+            if (i < splitOffset) {
+                splitCount += v.length;
+                lastKeptEnd = Math.min(splitOffset, i + step);
+            }
+        }
+        i += step;
     }
     return {
         text,
@@ -416,7 +619,7 @@ function computeRawIndex(raw, full, caretOffset) {
     const W = normalize(raw, true, true);
     const wLen = W.text.length;
 
-    if (!wLen) return raw.length;
+    if (!wLen) return caretOffset === 0 ? 0 : raw.length;
 
     const k = R.splitCount;
     let a = matchIndex(R.text, W.text, k);
@@ -428,9 +631,23 @@ function computeRawIndex(raw, full, caretOffset) {
     const base = a > 0 ? W.map[a - 1] + 1 : 0;   // just after the previous letter
     const limit = a < wLen ? W.map[a] : raw.length; // just before the next letter
 
-    // Caret sits right after whitespace -> it's at the start of the next word,
-    // so skip over any markdown symbols in between (e.g. "** nice").
-    if (gap > 0 && caretOffset > 0 && /\s/.test(full[caretOffset - 1])) return limit;
+    if (gap > 0 && caretOffset > 0) {
+        const prevCh = full[caretOffset - 1];
+        if (/\s/.test(prevCh)) {
+            // Caret sits right after whitespace: if the next rendered char is a letter/digit
+            // (or no matching punctuation precedes it), skip markdown delimiters to `limit`.
+            const nextCh = full[caretOffset];
+            if (nextCh && !KEEP.test(nextCh)) {
+                const hit = raw.indexOf(nextCh, base);
+                if (hit !== -1 && hit < limit) return hit;
+            }
+            return limit;
+        }
+        // Caret sits right after punctuation (e.g. a quote or comma): align right after the
+        // matching raw character rather than blindly adding `gap` across markdown markers.
+        const hit = raw.lastIndexOf(prevCh, limit - 1);
+        if (hit >= base) return hit + 1;
+    }
 
     return Math.min(base + gap, limit);
 }
@@ -458,11 +675,13 @@ function isWordCh(str, i) {
     return isWordCodePoint(c);
 }
 
-// word character, or an apostrophe sitting between two word characters (don't, it's)
+// word character, or an apostrophe / underscore sitting strictly between two word characters
+// (don't, it's, snake_case — while leaving _italic_ / __bold__ underscores outside)
 function isWordAt(str, i) {
     if (isWordCh(str, i)) return true;
     const c = str.charCodeAt(i);
-    return (c === 39 || c === 8217) && i > 0 && isWordCh(str, i - 1) && isWordCh(str, i + 1);
+    return (c === 39 || c === 8217 || c === 95)
+        && i > 0 && isWordCh(str, i - 1) && isWordCh(str, i + 1);
 }
 
 let segmenter = null;
@@ -470,8 +689,13 @@ let segmenter = null;
 // [start, end) of the word containing the word character at index i
 function expandWord(str, i) {
     const LIM = 200;
-    let s = i;
-    let e = i + 1;
+    const ci = str.charCodeAt(i);
+    const cpStart = (ci & 0xFC00) === 0xDC00 && i > 0 && (str.charCodeAt(i - 1) & 0xFC00) === 0xD800 ? i - 1 : i;
+    const sc = str.charCodeAt(cpStart);
+    const cpEnd = cpStart + ((sc & 0xFC00) === 0xD800 && cpStart + 1 < str.length && (str.charCodeAt(cpStart + 1) & 0xFC00) === 0xDC00 ? 2 : 1);
+
+    let s = cpStart;
+    let e = cpEnd;
     while (s > 0 && i - s < LIM && isWordAt(str, s - 1)) s--;
     while (e < str.length && e - i < LIM && isWordAt(str, e)) e++;
     if (e - s > 24) { // e.g. Chinese/Japanese text has no spaces: let the browser find the word
@@ -483,7 +707,7 @@ function expandWord(str, i) {
                 if (i >= a && i < b) return [a, b];
             }
         } catch { /* no Intl.Segmenter */ }
-        return [i, Math.min(str.length, i + 1)];
+        return [cpStart, cpEnd];
     }
     return [s, e];
 }
@@ -573,11 +797,12 @@ function getRenderedContext(mesText, x, y, knownPos = null) {
 }
 
 // The message text element under the given point, if it can be edited right now.
+// Uses findEditTextarea() so embedded HTML <textarea> widgets inside messages stay editable.
 function hoveredMesText(x, y) {
     const el = document.elementFromPoint(x, y);
     const mesText = el?.closest?.('.mes_text');
     if (!mesText) return null;
-    if (mesText.querySelector('textarea')) return null; // already editing, including unknown ST textarea variants
+    if (findEditTextarea(mesText.closest('.mes'))) return null;
     return mesText;
 }
 
@@ -612,17 +837,13 @@ function onBeforeInput(e) {
 }
 
 // Put the caret at pos, selecting the actual word it is on when highlighting is enabled.
-// Optionally accepts precomputed [start, end] bounds to avoid recalculating after layout settles.
-function placeCaret(ta, pos, precomputedBounds = undefined) {
+function placeCaret(ta, pos) {
     ta.focus({ preventScroll: true });
     activeHl = null;
     if (cfg().highlight) {
-        let bounds = precomputedBounds;
-        if (bounds === undefined) {
-            const v = ta.value;
-            const i = wordIndexNear(v, pos);
-            bounds = i >= 0 ? expandWord(v, i) : null;
-        }
+        const v = ta.value;
+        const i = wordIndexNear(v, pos);
+        const bounds = i >= 0 ? expandWord(v, i) : null;
         if (bounds) {
             const [s, e] = bounds;
             ta.setSelectionRange(s, e);
@@ -635,9 +856,17 @@ function placeCaret(ta, pos, precomputedBounds = undefined) {
     return null;
 }
 
+function selectionMatches(sPos, ePos) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount !== 1) return false;
+    const r = sel.getRangeAt(0);
+    return r.startContainer === sPos.node && r.startOffset === sPos.offset
+        && r.endContainer === ePos.node && r.endOffset === ePos.offset;
+}
+
 // Selecting the word in the rendered (non-edit) message using pre-resolved DOM positions
 function highlightRenderedPositions(sPos, ePos) {
-    if (!sPos || !ePos) return;
+    if (!sPos || !ePos || selectionMatches(sPos, ePos)) return;
     const range = document.createRange();
     range.setStart(sPos.node, sPos.offset);
     range.setEnd(ePos.node, ePos.offset);
@@ -651,8 +880,7 @@ function highlightRenderedPositions(sPos, ePos) {
 /* ------------------------------------------------------------------ */
 
 const MIRROR_PROPS = [
-    'boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
-    'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+    'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
     'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariant', 'fontKerning',
     'fontFeatureSettings', 'fontVariationSettings', 'letterSpacing', 'lineHeight',
     'textTransform', 'textIndent', 'textAlign', 'direction', 'tabSize', 'wordSpacing',
@@ -670,7 +898,7 @@ function getMirrorElements() {
         mirrorSpan = document.createElement('span');
         mirrorSpan.textContent = '\u200b';
         mirrorDiv.append(mirrorText, mirrorSpan);
-        mirrorDiv.style.cssText = 'position:absolute;visibility:hidden;top:0;left:-9999px;height:auto;pointer-events:none;';
+        mirrorDiv.style.cssText = 'position:fixed;visibility:hidden;top:0;left:-9999px;height:auto;pointer-events:none;box-sizing:border-box;border:0;contain:layout style;';
     }
     return { div: mirrorDiv, text: mirrorText, span: mirrorSpan };
 }
@@ -683,10 +911,9 @@ function measureCaretTop(textarea, pos) {
         const p = MIRROR_PROPS[i];
         div.style[p] = cs[p];
     }
-    // A vertical scrollbar narrows the text area, which changes the wrapping: mirror that
-    const scrollbar = textarea.offsetWidth - textarea.clientWidth
-        - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
-    if (scrollbar > 0) div.style.width = `${parseFloat(cs.width) - scrollbar}px`;
+    // clientWidth is always content + padding excluding borders and vertical scrollbar,
+    // regardless of the textarea's box-sizing.
+    div.style.width = `${textarea.clientWidth}px`;
     div.style.whiteSpace = cs.whiteSpace || 'pre-wrap';
     div.style.overflowWrap = cs.overflowWrap || 'break-word';
 
@@ -695,6 +922,7 @@ function measureCaretTop(textarea, pos) {
     const top = span.offsetTop;
     const height = span.offsetHeight;
     div.remove();
+    text.nodeValue = '';
     return { top, height };
 }
 
@@ -709,7 +937,7 @@ function alignCaret(textarea, pos, mouseY) {
     const rect = textarea.getBoundingClientRect();
     const caretY = rect.top + textarea.clientTop + top - textarea.scrollTop + height / 2;
     const chat = document.getElementById('chat');
-    if (chat) chat.scrollTop += caretY - mouseY;
+    if (chat) scrollChatBy(chat, caretY - mouseY);
 }
 
 /* ------------------------------------------------------------------ */
@@ -805,16 +1033,30 @@ function openCollapsedAround(mesText, caretPosObj) {
     }
 }
 
+function hasClosedDetailsAncestor(mesText, caretPosObj) {
+    const start = caretPosObj?.node?.parentElement;
+    if (!start) return false;
+    const summary = start.closest('summary');
+    for (let el = start; el && el !== mesText; el = el.parentElement) {
+        if (el.tagName === 'DETAILS' && !el.open && summary?.parentElement !== el) return true;
+    }
+    return false;
+}
+
 // Viewport Y of the character at `caretPosObj` in mesText
 function rectYAtPosition(mesText, caretPosObj) {
     if (!caretPosObj) return null;
     const { node, offset } = caretPosObj;
+    const val = node.nodeValue;
+    if (!val || offset < 0 || offset >= val.length) return null;
+    const c = val.charCodeAt(offset);
+    const step = (c & 0xFC00) === 0xD800 && offset + 1 < val.length && (val.charCodeAt(offset + 1) & 0xFC00) === 0xDC00 ? 2 : 1;
     const range = document.createRange();
     range.setStart(node, offset);
-    range.setEnd(node, Math.min(node.nodeValue.length, offset + 1));
+    range.setEnd(node, Math.min(val.length, offset + step));
     const rects = range.getClientRects();
     const r = rects.length ? rects[0] : range.getBoundingClientRect();
-    if (!r || (!r.height && !r.top)) return null;
+    if (!r || !r.height) return null;
     return r.top + r.height / 2;
 }
 
@@ -844,7 +1086,11 @@ function applyFinish(state, chat, mes) {
     const idx = state.cachedIdx;
     if (idx === null) return;
 
-    if (!state.cachedPositions?.caret?.node?.isConnected) {
+    const posValid = state.cachedPositions?.caret?.node?.isConnected
+        && (!c.highlight || state.cachedWordStart < 0
+            || (state.cachedPositions.sPos?.node?.isConnected && state.cachedPositions.ePos?.node?.isConnected));
+
+    if (!posValid) {
         state.cachedPositions = resolveTextPositions(
             mesText,
             idx,
@@ -858,9 +1104,10 @@ function applyFinish(state, chat, mes) {
     // Do this first: hidden text has no position to scroll to or highlight
     if (c.reopenCollapsed && caret) openCollapsedAround(mesText, caret);
 
-    // Selecting a rendered range can cause the browser to scroll it into view. Do that first,
-    // then make the intended caret-position correction the last layout-changing operation.
-    if (c.highlight && sPos && ePos) {
+    // Selecting a rendered range can cause the browser to scroll it into view (and can auto-open
+    // closed <details>). Do that first (skipping if still inside a closed <details>), then apply
+    // our scroll correction last.
+    if (c.highlight && sPos && ePos && (c.reopenCollapsed || !hasClosedDetailsAncestor(mesText, caret))) {
         try { highlightRenderedPositions(sPos, ePos); } catch (err) { console.warn(LOG, 'highlight failed', err); }
     }
 
@@ -878,7 +1125,7 @@ function applyFinish(state, chat, mes) {
         if (desired === null || desired < cr.top + margin || desired > cr.bottom - margin) {
             desired = cr.top + cr.height / 2;
         }
-        chat.scrollTop += y - desired;
+        scrollChatBy(chat, y - desired);
     }
 }
 
@@ -902,7 +1149,7 @@ async function onEditFinishing(mes, textarea, reason = 'save', initialEvent = nu
     if (!c.enabled || (!c.scrollOnDone && !c.highlight && !c.reopenCollapsed)) return;
     const mesId = mes.getAttribute('mesid');
     const chat = document.getElementById('chat');
-    if (mesId === null || !chat) return;
+    if (mesId === null || mesId === '' || !chat) return;
 
     const currentValue = textarea.value;
     const currentPos = caretPos(textarea);
@@ -988,7 +1235,8 @@ async function editAtPoint(x, y, hit = null) {
     // Invalidate any delayed restoration from an older save/cancel before this edit begins.
     finishToken++;
     editStartedAt = performance.now();
-    editBtn.click();
+    internalEditClick = true;
+    try { editBtn.click(); } finally { internalEditClick = false; }
 
     const textarea = await waitFor(mes, () => {
         const ta = findEditTextarea(mes);
@@ -1004,13 +1252,15 @@ async function editAtPoint(x, y, hit = null) {
         return null;
     }, 1500);
     if (!textarea) return;
+
+    editStartedAt = performance.now();
     currentEditor = textarea;
     originalEditValues.set(textarea, textarea.value);
 
     const initialValue = textarea.value;
     const pos = Math.min(computeRawIndex(initialValue, full, caretOffset), initialValue.length);
 
-    const wordBounds = placeCaret(textarea, pos);
+    placeCaret(textarea, pos);
 
     // Let the textarea finish auto-sizing, then align it under the mouse. If the user has
     // already typed or moved the caret while the layout settled, don't steal focus/selection
@@ -1025,9 +1275,8 @@ async function editAtPoint(x, y, hit = null) {
     if (cfg().alignCaret) {
         try { alignCaret(textarea, pos, y); } catch (err) { console.warn(LOG, 'caret alignment failed', err); }
     }
-    // Reapply the highlight using the already-computed word bounds if still untouched.
-    if (textarea.value === initialValue && textarea.isConnected) {
-        placeCaret(textarea, pos, wordBounds);
+    if (textarea.isConnected && document.activeElement !== textarea) {
+        textarea.focus({ preventScroll: true });
     }
 }
 
@@ -1062,7 +1311,8 @@ function getChatArray() {
 function getFullMessageText(mes) {
     const ta = findEditTextarea(mes);
     if (ta) return ta.value;
-    const msg = getChatArray()?.[Number(mes.getAttribute('mesid'))];
+    const id = getMesId(mes);
+    const msg = id >= 0 ? getChatArray()?.[id] : null;
     if (msg && typeof msg.mes === 'string') return msg.mes;
     return mes.querySelector('.mes_text')?.textContent ?? '';
 }
@@ -1118,8 +1368,9 @@ const escapeHtml = (str) => String(str).replace(/[&<>"']/g, (ch) => ESC_MAP[ch])
 
 // SillyTavern removes only the current swipe when the last character message has several
 function isSwipeOnlyDelete(mes) {
+    const id = getMesId(mes);
+    if (id < 0) return false;
     const chat = getChatArray();
-    const id = Number(mes.getAttribute('mesid'));
     const msg = chat?.[id];
     return !!msg && Array.isArray(msg.swipes) && msg.swipes.length > 1 && !msg.is_user && id === chat.length - 1;
 }
@@ -1148,11 +1399,10 @@ async function deleteCurrentSwipe(mes) {
     window.toastr?.warning('This SillyTavern version has no way for Hover Edit to delete a single swipe.', 'Hover Edit');
 }
 
-async function confirmDeletion(mes) {
-    const id = Number(mes.getAttribute('mesid'));
+async function confirmDeletion(mes, swipeOnly = isSwipeOnlyDelete(mes)) {
+    const id = getMesId(mes);
     const chat = getChatArray();
-    const msg = chat?.[id];
-    const swipeOnly = isSwipeOnlyDelete(mes);
+    const msg = id >= 0 ? chat?.[id] : null;
     const what = swipeOnly ? 'swipe' : 'message';
     let preview = (typeof msg?.mes === 'string' ? msg.mes : (mes.querySelector('.mes_text')?.textContent ?? ''))
         .replace(/\s+/g, ' ').trim();
@@ -1173,20 +1423,29 @@ async function deleteAtPoint(x, y) {
     const mes = hoveredMessage(x, y);
     if (!mes) return;
     const mesId = mes.getAttribute('mesid');
+    if (getMesId(mes) < 0) return;
 
-    if (cfg().confirmDelete && !(await confirmDeletion(mes))) return;
+    const wasSwipeOnly = isSwipeOnlyDelete(mes);
+    if (cfg().confirmDelete && !(await confirmDeletion(mes, wasSwipeOnly))) return;
 
     // The chat can change while the popup is open
     if (!mes.isConnected || mes.getAttribute('mesid') !== mesId) return;
 
+    const nowSwipeOnly = isSwipeOnlyDelete(mes);
+    if (cfg().confirmDelete && nowSwipeOnly !== wasSwipeOnly) {
+        if (!(await confirmDeletion(mes, nowSwipeOnly))) return;
+        if (!mes.isConnected || mes.getAttribute('mesid') !== mesId) return;
+    }
+
     // Last character message with several swipes: delete only the swipe that is showing
-    if (isSwipeOnlyDelete(mes)) {
+    if (nowSwipeOnly) {
         await deleteCurrentSwipe(mes);
         return;
     }
 
     // SillyTavern's delete button works on the message that is open in the editor, so enter
     // edit mode first (unless the message is being edited already).
+    let openedForDelete = false;
     if (!findEditTextarea(mes)) {
         const editBtn = mes.querySelector('.mes_edit');
         if (!editBtn) {
@@ -1196,7 +1455,8 @@ async function deleteAtPoint(x, y) {
         const existing = new Set(mes.querySelectorAll('.mes_text textarea'));
         finishToken++;
         editStartedAt = performance.now();
-        editBtn.click();
+        internalEditClick = true;
+        try { editBtn.click(); } finally { internalEditClick = false; }
         const textarea = await waitFor(mes, () => {
             const ta = findEditTextarea(mes);
             if (ta) return ta;
@@ -1214,10 +1474,19 @@ async function deleteAtPoint(x, y) {
             window.toastr?.warning('Could not open the message to delete it.', 'Hover Edit');
             return;
         }
+        openedForDelete = true;
     }
 
     const delBtn = mes.querySelector('.mes_edit_delete');
     if (!delBtn) {
+        if (openedForDelete) {
+            const cancelBtn = mes.querySelector('.mes_edit_cancel');
+            if (cancelBtn) {
+                internalFinish = true;
+                try { cancelBtn.click(); } finally { internalFinish = false; }
+            }
+            currentEditor = null;
+        }
         window.toastr?.warning('Could not find the delete button of this message.', 'Hover Edit');
         return;
     }
@@ -1239,15 +1508,14 @@ async function deleteHovered(x = lastX, y = lastY) {
     }
 }
 
-
 /* ------------------------------------------------------------------ */
 /* Save the edit as a new swipe                                        */
 /* ------------------------------------------------------------------ */
 
-function cloneExtra(extra) {
+function cloneExtra(extra, keepTokenCount = false) {
     let copy;
     try { copy = structuredClone(extra ?? {}); } catch { copy = { ...(extra ?? {}) }; }
-    delete copy.token_count; // the text changed, so a cached count would be wrong
+    if (!keepTokenCount) delete copy.token_count; // text changed, so a cached count would be wrong
     return copy;
 }
 
@@ -1256,16 +1524,17 @@ function cloneExtra(extra) {
 // SillyTavern has no swipes for user messages.
 async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
     if (swipeSaving) return;
+    const mesId = getMesId(mes);
     const chatArr = ST.chat ?? getChatArray();
-    const mesId = Number(mes.getAttribute('mesid'));
-    const msg = chatArr?.[mesId];
+    const msg = mesId >= 0 ? chatArr?.[mesId] : null;
     if (!msg) { window.toastr?.warning('Could not find this message in the chat.', 'Hover Edit'); return; }
     if (msg.is_user || msg.is_system) {
         window.toastr?.warning('Only character messages can have swipes.', 'Hover Edit');
         return;
     }
     const newText = textarea.value;
-    if (newText === msg.mes) {
+    const baseline = originalEditValues.get(textarea);
+    if (newText === msg.mes || (baseline !== undefined && newText === baseline)) {
         window.toastr?.info('Nothing was changed, so there is no new swipe to make.', 'Hover Edit');
         return;
     }
@@ -1274,6 +1543,8 @@ async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
 
     swipeSaving = true;
     try {
+        const tokenPromise = countMessageTokens(newText);
+
         // Scroll back / highlight like a normal save: the new swipe holds the text you edited.
         onEditFinishing(mes, textarea, 'save', initialEvent).catch((err) => console.warn(LOG, err));
 
@@ -1287,31 +1558,63 @@ async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
         while (msg.swipe_info.length < msg.swipes.length) {
             msg.swipe_info.push({ send_date: msg.send_date, gen_started: msg.gen_started, gen_finished: msg.gen_finished, extra: {} });
         }
-        // The live message data belongs to the swipe being left: keep it with that swipe
-        msg.swipe_info[cur] = { ...(msg.swipe_info[cur] ?? {}), extra: cloneExtra(msg.extra) };
+        // The live message data belongs to the unchanged swipe being left: keep its token_count
+        msg.swipe_info[cur] = { ...(msg.swipe_info[cur] ?? {}), extra: cloneExtra(msg.extra, true) };
 
         const sendDate = ST.getMessageTimeStamp?.() ?? new Date().toISOString();
+        const newExtra = cloneExtra(msg.extra, false);
         msg.swipes.push(newText);
-        msg.swipe_info.push({ send_date: sendDate, extra: cloneExtra(msg.extra) });
-        msg.swipe_id = msg.swipes.length - 1;
+        const newSwipeIdx = msg.swipes.length - 1;
+        msg.swipe_info.push({ send_date: sendDate, extra: cloneExtra(newExtra, false) });
+        msg.swipe_id = newSwipeIdx;
         msg.mes = newText;
         msg.send_date = sendDate;
-        msg.extra = cloneExtra(msg.extra);
+        msg.extra = newExtra;
         delete msg.gen_started;
         delete msg.gen_finished;
 
-        // Close the editor with SillyTavern's own cancel button (it re-renders from the data
-        // above, which now holds the new swipe), then re-render once more to be certain.
+        // Close the editor with SillyTavern's own cancel button (which re-renders .mes_text from
+        // `msg` above); only invoke updateMessageBlock as a fallback if the editor stays open.
         internalFinish = true;
         try { cancelBtn.click(); } finally { internalFinish = false; }
-        try { ST.updateMessageBlock?.(mesId, msg); } catch (err) { console.warn(LOG, 're-render failed', err); }
+        if (findEditTextarea(mes)) {
+            try { ST.updateMessageBlock?.(mesId, msg); } catch (err) { console.warn(LOG, 're-render failed', err); }
+        }
 
         const counter = mes.querySelector('.swipes-counter');
         if (counter) counter.textContent = `${msg.swipe_id + 1}\u200b/\u200b${msg.swipes.length}`;
         if (mesId === chatArr.length - 1) { try { ST.showSwipeButtons?.(); } catch { /* cosmetic */ } }
 
-        try { await ST.eventSource?.emit(ST.event_types?.MESSAGE_SWIPED, mesId); } catch (err) { console.warn(LOG, err); }
         const save = ST.saveChatConditional ?? window.SillyTavern?.getContext?.().saveChat;
+        const tokCount = await Promise.race([tokenPromise, sleep(TOKEN_COUNT_WAIT_MS).then(() => undefined)]);
+        const tokEl = mes.querySelector('.tokenCounterDisplay');
+        if (typeof tokCount === 'number') {
+            if (msg.swipe_info[newSwipeIdx]) {
+                msg.swipe_info[newSwipeIdx].extra = { ...(msg.swipe_info[newSwipeIdx].extra ?? {}), token_count: tokCount };
+            }
+            if (chatArr[mesId] === msg && msg.swipe_id === newSwipeIdx && msg.mes === newText) {
+                msg.extra.token_count = tokCount;
+                if (tokEl) tokEl.textContent = `${tokCount}t`;
+            }
+        } else {
+            if (tokEl) tokEl.textContent = '';
+            if (tokCount === undefined) {
+                tokenPromise.then((lateCount) => {
+                    if (typeof lateCount !== 'number') return;
+                    if (msg.swipe_info[newSwipeIdx]) {
+                        msg.swipe_info[newSwipeIdx].extra = { ...(msg.swipe_info[newSwipeIdx].extra ?? {}), token_count: lateCount };
+                    }
+                    if (chatArr[mesId] !== msg || msg.swipe_id !== newSwipeIdx || msg.mes !== newText) return;
+                    msg.extra.token_count = lateCount;
+                    const curMes = findMessageById(document.getElementById('chat'), mesId);
+                    const curTok = curMes?.querySelector('.tokenCounterDisplay');
+                    if (curTok) curTok.textContent = `${lateCount}t`;
+                    save?.();
+                }).catch((err) => console.warn(LOG, err));
+            }
+        }
+
+        try { await ST.eventSource?.emit(ST.event_types?.MESSAGE_SWIPED, mesId); } catch (err) { console.warn(LOG, err); }
         await save?.();
         window.toastr?.success(`Saved as swipe ${msg.swipe_id + 1}/${msg.swipes.length}.`, 'Hover Edit');
     } catch (err) {
@@ -1338,9 +1641,10 @@ function postSpeaker(ctx, chatArr) {
         }
         return null;
     }
-    if (ctx.characterId === undefined || ctx.characterId === null) return null;
+    if (ctx.characterId === undefined || ctx.characterId === null || ctx.characterId === -1) return null;
     const ch = ctx.characters?.[ctx.characterId];
-    const name = ctx.name2 ?? ch?.name;
+    if (!ch) return null;
+    const name = ctx.name2 ?? ch.name;
     return name ? { name } : null;
 }
 
@@ -1360,21 +1664,56 @@ async function postAsCharacter(text, speaker, chatArr) {
     if (speaker.original_avatar) msg.original_avatar = speaker.original_avatar;
     if (speaker.force_avatar) msg.force_avatar = speaker.force_avatar;
 
-    // Same steps as a normal character reply: add, announce, render, announce, save
+    try { ST.hideSwipeButtons?.(); } catch { /* cosmetic */ }
+
+    // Same steps as a normal character reply: add, announce, count tokens, render, announce, save
     chatArr.push(msg);
     const id = chatArr.length - 1;
+    let rendered = false;
+    let countedText = text;
+    let tokenPromise;
+    let fastCount;
     try {
         await ST.eventSource?.emit(ST.event_types?.MESSAGE_RECEIVED, id, 'extension');
+        countedText = msg.mes;
+        tokenPromise = countMessageTokens(countedText);
+        fastCount = await Promise.race([tokenPromise, sleep(TOKEN_COUNT_WAIT_MS).then(() => undefined)]);
+        if (typeof fastCount === 'number') {
+            msg.extra.token_count = fastCount;
+            msg.swipe_info[0].extra.token_count = fastCount;
+        }
         ST.addOneMessage(msg);
+        rendered = true;
         await ST.eventSource?.emit(ST.event_types?.CHARACTER_MESSAGE_RENDERED, id, 'extension');
     } catch (err) {
-        // Don't leave a message in the chat data that never made it onto the screen
+        // Don't leave orphaned chat data or orphaned rendered DOM elements on failure
         const at = chatArr.lastIndexOf(msg);
         if (at !== -1) chatArr.splice(at, 1);
+        if (rendered) {
+            findMessageById(document.getElementById('chat'), id)?.remove();
+        }
+        try { ST.showSwipeButtons?.(); } catch { /* cosmetic */ }
         throw err;
     }
+    try { ST.showSwipeButtons?.(); } catch { /* cosmetic */ }
     const save = ST.saveChatConditional ?? window.SillyTavern?.getContext?.().saveChat;
     await save?.();
+
+    // If counting took longer than the quick wait window (e.g. a remote tokenizer),
+    // populate the counter and save once it resolves.
+    if (fastCount === undefined && tokenPromise) {
+        tokenPromise.then((lateCount) => {
+            if (typeof lateCount !== 'number') return;
+            if (msg.swipe_info[0]) {
+                msg.swipe_info[0].extra = { ...(msg.swipe_info[0].extra ?? {}), token_count: lateCount };
+            }
+            if (chatArr[id] !== msg || msg.swipe_id !== 0 || msg.mes !== countedText) return;
+            msg.extra.token_count = lateCount;
+            const counter = findMessageById(document.getElementById('chat'), id)?.querySelector('.tokenCounterDisplay');
+            if (counter) counter.textContent = `${lateCount}t`;
+            save?.();
+        }).catch((err) => console.warn(LOG, err));
+    }
 }
 
 // Tell SillyTavern the send box changed (a real event, so every listener hears it, including
@@ -1384,13 +1723,12 @@ function notifyInput(ta) {
 }
 
 // SillyTavern remembers unsent text and puts it back in the send box next session. After posting
-// the text as a character message it must not come back, so remove any stored copy of it.
-// Only values that are exactly the posted text are removed.
+// the text as a character message it must not come back, so remove any stored draft matching it.
 function purgeSavedDraft(text) {
     const wanted = String(text ?? '').trim();
     if (!wanted) return;
     const draftKey = /input|draft|textarea|unsent|restore/i;
-    const matches = (key, val) => typeof val === 'string' && val.trim() === wanted && (wanted.length >= 12 || draftKey.test(key));
+    const matches = (key, val) => typeof val === 'string' && val.trim() === wanted && draftKey.test(key);
 
     for (const store of [window.localStorage, window.sessionStorage]) {
         try {
@@ -1399,14 +1737,15 @@ function purgeSavedDraft(text) {
             }
         } catch { /* storage unavailable */ }
     }
-    // Newer SillyTavern versions keep some UI state in their own account storage
-    import('../../../util/AccountStorage.js').then(({ accountStorage }) => {
+    try {
+        const accountStorage = window.SillyTavern?.getContext?.().accountStorage;
         const state = accountStorage?.getState?.() ?? accountStorage?.state;
-        if (!state || typeof state !== 'object') return;
-        for (const key of Object.keys(state)) {
-            if (matches(key, state[key])) accountStorage.removeItem(key);
+        if (state && typeof state === 'object') {
+            for (const key of Object.keys(state)) {
+                if (matches(key, state[key])) accountStorage.removeItem(key);
+            }
         }
-    }).catch(() => { /* not available in this version */ });
+    } catch { /* accountStorage unavailable */ }
 }
 
 // Posts what is in the send box as a message from the character, without sending anything to
@@ -1416,6 +1755,8 @@ function postFromSendBox(e) {
     if (!ta) return false;
     const text = ta.value ?? '';
     if (!text.trim()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         window.toastr?.info('Type something in the send box first.', 'Hover Edit');
         return true;
     }
@@ -1427,6 +1768,12 @@ function postFromSendBox(e) {
         console.warn(LOG, 'missing SillyTavern functions', { ctx: !!ctx, chat: Array.isArray(chatArr), addOneMessage: typeof ST.addOneMessage });
         window.toastr?.warning('This SillyTavern version does not expose what Hover Edit needs to post a message.', 'Hover Edit');
         return false;
+    }
+    if (ctx.streamingProcessor || ST.is_send_press) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        window.toastr?.warning('Wait for the current response to finish generating before posting.', 'Hover Edit');
+        return true;
     }
     const speaker = postSpeaker(ctx, chatArr);
     if (!speaker) {
@@ -1474,9 +1821,10 @@ function handleEditorKey(e) {
     const mes = ta.closest('.mes');
     if (!mes || e.isComposing) return false;
     const c = cfg();
+    if (!c.enabled) return false;
 
     // Our own save hotkey (only when it isn't SillyTavern's built-in Ctrl + Enter)
-    if (c.enabled && !e.repeat && !isNativeSave(c.saveHotkey) && hotkeyMatches(e, c.saveHotkey)) {
+    if (!e.repeat && !isNativeSave(c.saveHotkey) && hotkeyMatches(e, c.saveHotkey)) {
         const doneBtn = mes.querySelector('.mes_edit_done');
         if (doneBtn) {
             e.preventDefault();
@@ -1487,7 +1835,7 @@ function handleEditorKey(e) {
     }
 
     // Save as a new swipe (keeps the swipe being edited as it was)
-    if (c.enabled && !e.repeat && hotkeyMatches(e, c.swipeHotkey)) {
+    if (!e.repeat && hotkeyMatches(e, c.swipeHotkey)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         saveEditAsNewSwipe(mes, ta, e);
@@ -1496,11 +1844,11 @@ function handleEditorKey(e) {
 
     // Cancel (Esc) and SillyTavern's own Ctrl/Cmd + Enter save: SillyTavern does the work,
     // we only remember where the caret is so we can take you back to it afterwards.
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         onEditFinishing(mes, ta, 'cancel', e).catch((err) => console.warn(LOG, err));
         return false;
     }
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
         onEditFinishing(mes, ta, 'save', e).catch((err) => console.warn(LOG, err));
         return false;
     }
@@ -1515,14 +1863,19 @@ function onKeyDown(e) {
     if (capturing) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (MODIFIER_CODES.has(e.code)) return; // wait for the real key
+        if (MODIFIER_CODES.has(e.code) || NON_BINDABLE_CODES.has(e.code)) return;
         if (e.code === 'Escape') {
             capturing = null;
+            syncListeners();
             refreshHotkeyButtons();
             return;
         }
-        // The save hotkeys are pressed while typing, so anything that types (letters, Enter, Space,
-        // Shift + key...) would break typing. Only Ctrl/Alt/Meta combos and F-keys are safe.
+        if (e.code === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            window.toastr?.warning('Tab cannot be bound without Ctrl, Alt or Meta.', 'Hover Edit');
+            return;
+        }
+        // The save/post hotkeys are pressed while typing, so anything that types (letters, Enter,
+        // Space, Shift + key...) would break typing. Only Ctrl/Alt/Meta combos and F-keys are safe.
         if ((capturing === 'save' || capturing === 'swipe' || capturing === 'post') && !e.ctrlKey && !e.altKey && !e.metaKey && !/^F\d{1,2}$/.test(e.code)) {
             window.toastr?.warning('Hotkeys used while editing need Ctrl, Alt or Meta (or a non-typing key like F2).', 'Hover Edit');
             return;
@@ -1535,18 +1888,21 @@ function onKeyDown(e) {
         }
         cfg()[HOTKEY_SLOTS[capturing].setting] = { code: e.code, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey };
         capturing = null;
+        syncListeners();
         saveSettingsDebounced();
         refreshHotkeyButtons();
         return;
     }
 
+    if (!cfg().enabled) return;
+
     // "Post as character" hotkey: in the send box, whatever the connection status is
-    if (e.target?.id === 'send_textarea' && e.isTrusted && !e.repeat && !e.isComposing && cfg().enabled
+    if (e.target?.id === 'send_textarea' && e.isTrusted && !e.repeat && !e.isComposing
         && hotkeyMatches(e, cfg().postHotkey) && postFromSendBox(e)) return;
 
     if (isEditTextarea(e.target) && handleEditorKey(e)) return;
 
-    if (!cfg().enabled || e.repeat) return;
+    if (e.repeat) return;
     const action = HOTKEY_ACTIONS.find((a) => hotkeyMatches(e, cfg()[a.setting]));
     if (!action) return;
     const hk = cfg()[action.setting];
@@ -1564,7 +1920,11 @@ function onKeyDown(e) {
 
 function onDblClick(e) {
     const c = cfg();
-    if (e.isTrusted && c.enabled && c.clickToEdit && c.clickNeedsDouble) tryClickEdit(e);
+    if (!e.isTrusted || !c.enabled || !c.clickToEdit || !c.clickNeedsDouble) return;
+    // Ignore the second click if click 1 just triggered an outside-click save (which closes
+    // the previous editor and can shift message layout underneath the cursor).
+    if (performance.now() - lastOutsideSaveAt < DOUBLE_AFTER_SAVE_MS) return;
+    tryClickEdit(e);
 }
 
 function onMouseMove(e) {
@@ -1575,9 +1935,16 @@ function onMouseMove(e) {
 // Every primary press: remember where it started (to tell clicks from drags), cancel hotkey
 // capture when clicking elsewhere, and drop our word marker when the user places their own caret.
 function onPointerDown(e) {
-    if (e.button === 0) lastDown = { x: e.clientX, y: e.clientY, target: e.target };
+    if (e.button === 0) {
+        lastDown = {
+            x: e.clientX,
+            y: e.clientY,
+            editorRef: isEditTextarea(e.target) && typeof WeakRef === 'function' ? new WeakRef(e.target) : null,
+        };
+    }
     if (capturing && !e.target?.closest?.('.hover_edit_hotkey_btn')) {
         capturing = null;
+        syncListeners();
         refreshHotkeyButtons();
     }
     if (activeHl && e.target === activeHl.ta) activeHl = null;
@@ -1648,28 +2015,36 @@ function saveOnOutsideClick(e) {
     if (!ta || !(target instanceof Element) || !target.isConnected) return false;
 
     // Pressing inside the editor and releasing outside (selecting text) is not an outside click
-    if (target === ta || lastDown?.target === ta) return false;
+    if (target === ta || lastDown?.editorRef?.deref() === ta) return false;
     if (target.closest(KEEP_EDITING)) return false;
     const mes = ta.closest('.mes');
-    // Other inputs of this same message (e.g. the reasoning editor) keep the edit open
-    if (mes?.contains(target) && target.closest('textarea, input, select, button, a, .menu_button, [contenteditable="true"]')) return false;
+    // Other interactive elements of this same message (e.g. reasoning editor or <summary> toggle)
+    // keep the edit open.
+    if (mes?.contains(target) && target.closest('textarea, input, select, button, a, summary, .menu_button, [contenteditable="true"]')) return false;
 
     const doneBtn = mes?.querySelector('.mes_edit_done');
     if (!doneBtn) return false;
+    lastOutsideSaveAt = performance.now();
     doneBtn.click(); // goes through onClickCapture below, which handles scroll / highlight
     return true;
 }
 
-// Clicking the checkmark (save) or the X (cancel), SillyTavern's edit button, or (when enabled)
+// Clicking the checkmark (save), X (cancel), delete, SillyTavern's edit button, or (when enabled)
 // a message word / the area outside the editor. Capture phase, so the textarea still exists.
 function onClickCapture(e) {
+    const c = cfg();
+    if (!c.enabled) return;
     const target = e.target;
     if (!(target instanceof Element)) return;
 
     // Single combined ancestor walk for all message edit buttons
-    const btn = target.closest('.mes_edit_done, .mes_edit_cancel, .mes_edit');
+    const btn = target.closest('.mes_edit_done, .mes_edit_cancel, .mes_edit_delete, .mes_edit');
     if (btn) {
-        if (internalFinish) return; // our own save-as-new-swipe is handling the scroll / highlight
+        if (btn.classList.contains('mes_edit_delete')) {
+            currentEditor = null;
+            return;
+        }
+        if (internalFinish || internalEditClick) return;
         if (!btn.classList.contains('mes_edit')) {
             const mes = btn.closest('.mes');
             const textarea = findEditTextarea(mes);
@@ -1700,6 +2075,7 @@ function onClickCapture(e) {
                 }
             }
             if (!textarea) return null;
+            editStartedAt = performance.now();
             if (!originalEditValues.has(textarea)) originalEditValues.set(textarea, textarea.value);
             return textarea;
         }, 1500).catch((err) => console.warn(LOG, 'could not capture edit baseline', err));
@@ -1707,21 +2083,42 @@ function onClickCapture(e) {
     }
 
     // Real mouse clicks only: our own programmatic clicks must not re-enter these
-    const c = cfg();
-    if (!e.isTrusted || !c.enabled) return;
+    if (!e.isTrusted) return;
     if (c.saveOnOutsideClick && saveOnOutsideClick(e)) return;
     if (c.clickToEdit && !c.clickNeedsDouble) tryClickEdit(e);
 }
 
+let keyDownAttached = false;
+let pointerDownAttached = false;
+let clickAttached = false;
 let mouseMoveAttached = false;
 let dblClickAttached = false;
+let attachedEventSource = null;
+let attachedEditEvent = null;
 
-// Dynamically attach/detach listeners that are only needed when specific settings are enabled
+// Dynamically attach/detach global listeners so disabled extensions have zero overhead
 function syncListeners() {
     const c = cfg();
+    const needKeyOrPointer = !!(c.enabled || capturing);
+    const needClick = !!c.enabled;
     const needMouseMove = !!c.enabled;
     const needDblClick = !!(c.enabled && c.clickToEdit && c.clickNeedsDouble);
 
+    if (needKeyOrPointer !== keyDownAttached) {
+        if (needKeyOrPointer) window.addEventListener('keydown', onKeyDown, true);
+        else window.removeEventListener('keydown', onKeyDown, true);
+        keyDownAttached = needKeyOrPointer;
+    }
+    if (needKeyOrPointer !== pointerDownAttached) {
+        if (needKeyOrPointer) document.addEventListener('pointerdown', onPointerDown, true);
+        else document.removeEventListener('pointerdown', onPointerDown, true);
+        pointerDownAttached = needKeyOrPointer;
+    }
+    if (needClick !== clickAttached) {
+        if (needClick) document.addEventListener('click', onClickCapture, true);
+        else document.removeEventListener('click', onClickCapture, true);
+        clickAttached = needClick;
+    }
     if (needMouseMove !== mouseMoveAttached) {
         if (needMouseMove) document.addEventListener('mousemove', onMouseMove, { passive: true });
         else document.removeEventListener('mousemove', onMouseMove);
@@ -1731,6 +2128,26 @@ function syncListeners() {
         if (needDblClick) document.addEventListener('dblclick', onDblClick, true);
         else document.removeEventListener('dblclick', onDblClick, true);
         dblClickAttached = needDblClick;
+    }
+
+    const ctx = window.SillyTavern?.getContext?.();
+    const evSrc = ST.eventSource ?? ctx?.eventSource;
+    const evType = ST.event_types?.MESSAGE_EDITED ?? ctx?.event_types?.MESSAGE_EDITED;
+    const needMessageEdited = !!(c.enabled && evSrc && evType);
+    if (needMessageEdited !== !!attachedEventSource) {
+        if (needMessageEdited) {
+            evSrc.on(evType, onMessageEdited);
+            attachedEventSource = evSrc;
+            attachedEditEvent = evType;
+        } else if (attachedEventSource) {
+            if (typeof attachedEventSource.removeListener === 'function') {
+                attachedEventSource.removeListener(attachedEditEvent, onMessageEdited);
+            } else {
+                attachedEventSource.off?.(attachedEditEvent, onMessageEdited);
+            }
+            attachedEventSource = null;
+            attachedEditEvent = null;
+        }
     }
 }
 
@@ -1871,12 +2288,14 @@ function buildSettingsUI() {
 
     for (const [key, slot] of Object.entries(HOTKEY_SLOTS)) {
         $(slot.btn).on('click', () => {
-            capturing = key;
+            capturing = capturing === key ? null : key;
+            syncListeners();
             refreshHotkeyButtons();
         });
         $(slot.reset).on('click', () => {
             cfg()[slot.setting] = { ...slot.def };
             capturing = null;
+            syncListeners();
             saveSettingsDebounced();
             refreshHotkeyButtons();
         });
@@ -1888,8 +2307,5 @@ jQuery(() => {
     loadSettings();
     buildSettingsUI();
     syncListeners();
-    document.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    document.addEventListener('click', onClickCapture, true);
     console.log(LOG, 'loaded');
 });

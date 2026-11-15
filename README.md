@@ -14,7 +14,7 @@ A quality of life [SillyTavern](https://github.com/SillyTavern/SillyTavern) exte
 - **Save hotkey.** Press it while typing in the editor to save the edit. SillyTavern's own `Ctrl + Enter` keeps working too.
 - **Save as a new swipe.** While editing a character message, press the swipe hotkey to add your edited text as a new swipe of the same message and switch to it. The swipe you were editing stays exactly as it was, so you can swipe back and compare.
 - **Post as character.** While typing in the send box, press the post hotkey to post the text as a message from the character instead of sending it to the AI. Handy when your API isn't connected, or when you simply want to write the character's reply yourself. In a group chat the character who spoke last is used.
-- **Markdown and format aware.** Works with messages containing `*actions*`, `**bold**`, quotes, HTML (including multi-line tags and comments), `{{macros}}`, entities, links and images, numbered lists, and code blocks such as fenced JSON, even though the edit box shows different text than the rendered message.
+- **Markdown and format aware.** Works with messages containing `*actions*`, `**bold**`, quotes, HTML (including multi-line tags and comments), `{{macros}}`, entities, links and images, numbered lists, inline code spans, and code blocks such as fenced JSON, even though the edit box shows different text than the rendered message.
 - **Copy the whole message with a hotkey.** Hover anywhere on a message and press the copy hotkey to put its full raw text (what the edit box shows) on the clipboard. If the message is open in the editor, the current editor content is copied.
 - **Delete a message with a hotkey.** Hover a message and press the delete hotkey. By default Hover Edit asks for confirmation first; the confirmation can be turned off in the settings.
 - Works on user messages, character messages, and swipes.
@@ -75,9 +75,9 @@ Open **Extensions → Hover Edit** to change settings.
 | Highlight the word at the caret | On | Selects the word at the caret in the editor, and highlights the corresponding word in the rendered message after saving or canceling. The editor selection is real, so typing replaces the selected word. |
 | Click a word in a message to edit it | On | A click on a word does the same as the edit hotkey. Links, images, buttons and other clickable things inside messages keep their normal behavior, clicks on spaces or punctuation are ignored, and dragging to select text never starts an edit. Ctrl, Alt, Shift or Meta clicks are ignored too. |
 | Require a double click | On | Makes click-to-edit need a double click instead of a single click, to avoid accidental edits. |
-| Click outside the editor to save the edit | On | Clicking outside the message editor presses its save (checkmark) button, so scrolling back and highlighting work as usual. Clicks on message buttons (the X to cancel, delete, copy...) and in popups are left alone. Selecting text in the editor and releasing the mouse outside it does not save. Use the X button or `Esc` to cancel. |
+| Click outside the editor to save the edit | On | Clicking outside the message editor presses its save (checkmark) button, so scrolling back and highlighting work as usual. Clicks on message buttons (the X to cancel, delete, copy...), reasoning toggles, extension settings, and popups are left alone. Selecting text in the editor and releasing the mouse outside it does not save. Use the X button or `Esc` to cancel. |
 | After an edit, reopen the collapsed block the caret was in | On | After saving or canceling, reopens the collapsible (`<details>`) block that contains your last caret position, since SillyTavern re-renders it closed. |
-| Edit hotkey | `Alt + E` | Click the button, then press the combination you want. `Esc` cancels, clicking elsewhere cancels, and **Reset** restores the default. |
+| Edit hotkey | `Alt + E` | Click the button, then press the combination you want. `Esc`, clicking the button again, or clicking elsewhere cancels, and **Reset** restores the default. |
 | Copy hotkey | `Alt + C` | Same way. Copies the whole message under the mouse (raw text, without reasoning). |
 | Delete hotkey | `Alt + Delete` | Same way. Deletes the message under the mouse. |
 | Ask for confirmation before deleting | On | Shows a confirm popup (with a short preview of the message) before the delete hotkey removes anything. When off, the message is deleted immediately and SillyTavern's own delete prompt is skipped as well. |
@@ -91,7 +91,7 @@ Open **Extensions → Hover Edit** to change settings.
 - The edit hotkey only does something when your mouse is over the text of a message that isn't already being edited. The copy and delete hotkeys work anywhere on a message (text, name, avatar), including a message that is being edited.
 - Two actions can't share one combination: Hover Edit refuses a combo that is already used by another of its hotkeys.
 - Like SillyTavern's own delete button, deleting the last character message when it has several swipes removes only the current swipe. The confirmation popup says "swipe" in that case.
-- With **Click outside the editor to save** on, the click that saves the edit only saves it. It does not also start a new edit, so click again to edit another message.
+- With **Click outside the editor to save** on, the click (or double click) that saves the edit only saves it. It does not also start a new edit, so click again to edit another message.
 - Save as new swipe only works on character messages (SillyTavern has no swipes for user messages). It triggers SillyTavern's "message swiped" event, like a normal swipe change, and saves the chat.
 - Default settings only apply to options you haven't saved yet. If you are updating from an older version and want the new defaults, press the **Reset** buttons next to the hotkeys and tick the options you want.
 
@@ -100,10 +100,10 @@ Open **Extensions → Hover Edit** to change settings.
 What you see in the chat is rendered text, but the edit box contains the raw text (markdown symbols, macros, and so on), so a simple character offset doesn't line up. Hover Edit:
 
 1. Finds which character in the rendered message is under your mouse.
-2. Reduces both the rendered and raw text to just their letters and numbers, ignoring markdown, punctuation, whitespace differences, and things that never render as text (HTML tags and comments, `{{macros}}`, entities, code fence lines like ` ```json `, link and image targets). Inside code blocks everything is kept as is, since it renders literally.
+2. Reduces both the rendered and raw text to just their letters and numbers, ignoring markdown, punctuation, whitespace differences, and things that never render as text (HTML tags and comments, `{{macros}}`, entities, code fence lines like ` ```json `, link and image targets). Inside code blocks and inline code spans HTML/entities/links are kept as is, since they render literally.
 3. Matches the text around your mouse (centered, before, and after it) against the raw text to find the same spot, then places the caret there.
 
-It only maps text when you invoke editing or finish an edit; it does not poll the chat. Click options are handled by a single click listener that does nothing while they are off. Temporary listeners are used only while a save/cancel restoration is running.
+It only maps text when you invoke editing or finish an edit; it does not poll the chat. Listeners are dynamically attached only as needed for enabled options—when disabled, no global chat or click listeners remain active. Temporary listeners are used only while a save/cancel restoration is running.
 
 ## Limitations and troubleshooting
 
@@ -111,6 +111,10 @@ It only maps text when you invoke editing or finish an edit; it does not poll th
 - The hotkeys are hover-based, so they aren't useful on touch-only devices. The click options also work with taps.
 - If a hotkey does nothing, check that **Enabled** is on, that your mouse is over message text (for the hover hotkeys) or the right text box has focus, and that the combination isn't being captured by your OS or browser. Try rebinding it.
 - Found a bug? Please [open an issue](https://github.com/serioos/Hover-Edit/issues) and include your SillyTavern version, your browser, and a short description of the message you were hovering.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
