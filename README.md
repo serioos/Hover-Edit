@@ -112,10 +112,6 @@ It only maps text when you invoke editing or finish an edit; it does not poll th
 - If a hotkey does nothing, check that **Enabled** is on, that your mouse is over message text (for the hover hotkeys) or the right text box has focus, and that the combination isn't being captured by your OS or browser. Try rebinding it.
 - Found a bug? Please [open an issue](https://github.com/serioos/Hover-Edit/issues) and include your SillyTavern version, your browser, and a short description of the message you were hovering.
 
-## Changelog
-
-See [CHANGELOG.md](CHANGELOG.md).
-
 ## License
 
 [MIT](LICENSE)
