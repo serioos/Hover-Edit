@@ -4,8 +4,9 @@
   "requires": [],
   "optional": [],
   "js": "index.js",
+  "css": "style.css",
   "author": "serioos",
-  "version": "1.6.4",
+  "version": "2.0.0",
   "homePage": "https://github.com/serioos/Hover-Edit",
   "auto_update": true
 }

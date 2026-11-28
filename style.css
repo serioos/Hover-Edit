@@ -1,0 +1,47 @@
+.hover_edit_settings .hover_edit_divider {
+    margin: 8px 0;
+}
+
+.hover_edit_settings .hover_edit_indent {
+    margin-left: 22px;
+}
+
+.hover_edit_settings .hover_edit_section_label {
+    display: block;
+    margin-bottom: 4px;
+    opacity: 0.85;
+}
+
+.hover_edit_settings .hover_edit_hotkey_group {
+    margin-top: 8px;
+}
+
+.hover_edit_settings .hover_edit_hotkey_row {
+    display: flex;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.hover_edit_settings .hover_edit_hotkey_btn {
+    flex: 1;
+    text-align: center;
+}
+
+.hover_edit_settings .hover_edit_hotkey_btn.capturing {
+    outline: 1px solid var(--SmartThemeQuoteColor, var(--active, #e18a24));
+    font-style: italic;
+}
+
+.hover_edit_settings .hover_edit_hint {
+    display: block;
+    margin-top: 4px;
+    opacity: 0.7;
+    line-height: 1.35;
+}
+
+.hover_edit_confirm_preview {
+    opacity: 0.72;
+    margin-top: 6px;
+    word-break: break-word;
+    font-size: 0.92em;
+}
